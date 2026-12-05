@@ -8,7 +8,7 @@ use crate::{
     },
     sleeve::{DiscHit, VinylPose},
     spectrum::{BANDS, Spectrum},
-    state::{self, ArtMode, Repeat, SavedState},
+    state::{self, ArtMode, CodeLang, LyricMode, Repeat, SavedState},
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::{
@@ -420,6 +420,8 @@ pub struct Deck {
     pub lyric_scroll: isize,
     pub zen: bool,
     pub art_mode: ArtMode,
+    pub lyric_mode: LyricMode,
+    pub code_lang: CodeLang,
     pub shuffle: bool,
     pub repeat: Repeat,
     pub autoplay: bool,
@@ -550,6 +552,8 @@ impl Deck {
             lyric_scroll: 0,
             zen: false,
             art_mode: saved.art_mode,
+            lyric_mode: saved.lyric_mode,
+            code_lang: saved.code_lang,
             shuffle: saved.shuffle,
             repeat: saved.repeat,
             autoplay: saved.autoplay,
@@ -596,6 +600,8 @@ impl Deck {
         self.saved.repeat = self.repeat;
         self.saved.autoplay = self.autoplay;
         self.saved.art_mode = self.art_mode;
+        self.saved.lyric_mode = self.lyric_mode;
+        self.saved.code_lang = self.code_lang;
         if self.live {
             let (q, cur) = self.queue.persist_slice();
             self.saved.queue = q;
@@ -1052,9 +1058,13 @@ impl Deck {
             self.frame = self.frame.wrapping_add(1);
         }
         self.sound = self.audio.snapshot();
-        let active_audio = self.live && self.motion && self.sound.state == State::Playing;
-        self.spectrum.set_active(active_audio);
-        self.bands = if active_audio {
+        let needs_fft = self.live
+            && self.motion
+            && self.sound.state == State::Playing
+            && !self.help
+            && (self.lyrics_open || self.zen || self.page != Page::Albums);
+        self.spectrum.set_active(needs_fft);
+        self.bands = if needs_fft {
             self.spectrum.sample()
         } else {
             None
@@ -1075,6 +1085,35 @@ impl Deck {
 
     pub fn is_animating_fast(&self) -> bool {
         self.live && self.vinyl.is_animating_fast()
+    }
+
+    /// Adaptive UI redraw interval (ms): stays snappy during direct vinyl interaction
+    /// and active lyrics, and sleeps deeply when idle, paused, or on static screens.
+    pub fn tick_interval_ms(&self) -> u64 {
+        if self.is_animating_fast() {
+            return 33;
+        }
+        let playing = self.live && self.sound.state == State::Playing;
+        let spinning = self.busy
+            || self.loading
+            || self.radio_loading
+            || (self.live && self.sound.state == State::Loading);
+        if !self.motion {
+            return if playing || spinning { 250 } else { 1000 };
+        }
+        if !self.live {
+            return if spinning { 125 } else { 180 };
+        }
+        if self.help {
+            return 600;
+        }
+        if playing {
+            if self.lyrics_open || self.zen { 66 } else { 95 }
+        } else if spinning {
+            125
+        } else {
+            350
+        }
     }
 
     pub fn audio_energy(&self) -> f32 {
@@ -1808,6 +1847,47 @@ impl Deck {
         self.save_state();
     }
 
+    pub fn set_lyric_mode(&mut self, mode: LyricMode) {
+        if !self.live {
+            return;
+        }
+        self.lyric_mode = mode;
+        self.lyric_scroll = 0;
+        self.status = if mode == LyricMode::Coding {
+            format!("{} ({})", mode.label(), self.code_lang.pill())
+        } else {
+            mode.label().into()
+        };
+        self.save_state();
+    }
+
+    pub fn cycle_lyric_mode(&mut self) {
+        self.set_lyric_mode(self.lyric_mode.next());
+    }
+
+    pub fn set_code_lang(&mut self, lang: CodeLang) {
+        if !self.live {
+            return;
+        }
+        self.code_lang = lang;
+        self.lyric_mode = LyricMode::Coding;
+        self.status = lang.label().into();
+        self.save_state();
+    }
+
+    pub fn cycle_code_lang(&mut self) {
+        if !self.live {
+            return;
+        }
+        self.code_lang = self.code_lang.next();
+        self.status = if self.lyric_mode == LyricMode::Coding {
+            self.code_lang.label().into()
+        } else {
+            format!("{} · press T for Coding lyrics", self.code_lang.label())
+        };
+        self.save_state();
+    }
+
     pub fn toggle_shuffle(&mut self) {
         if !self.live {
             return;
@@ -2193,6 +2273,8 @@ impl Deck {
             Char('g' | '3') => self.browse(Source::Playlists),
             Char('k' | '4') => self.open_queue(),
             Char('v') => self.cycle_art_mode(),
+            Char('t') => self.cycle_lyric_mode(),
+            Char('e') => self.cycle_code_lang(),
             Char('s') => self.toggle_shuffle(),
             Char('o') => self.cycle_repeat(),
             Char('u') => self.toggle_autoplay(),
@@ -2428,6 +2510,20 @@ mod tests {
         assert_eq!(d.art_mode, ArtMode::Turntable);
         d.key(ch('v'));
         assert_eq!(d.art_mode, ArtMode::Hd);
+        assert_eq!(d.lyric_mode, LyricMode::Original);
+        assert_eq!(d.code_lang, CodeLang::Rust);
+        d.key(ch('t'));
+        assert_eq!(d.lyric_mode, LyricMode::Coding);
+        d.key(ch('e'));
+        assert_eq!(d.code_lang, CodeLang::Python);
+        d.key(ch('e'));
+        assert_eq!(d.code_lang, CodeLang::JavaScript);
+        d.key(ch('e'));
+        assert_eq!(d.code_lang, CodeLang::Rust);
+        d.key(ch('t'));
+        assert_eq!(d.lyric_mode, LyricMode::Word);
+        d.key(ch('t'));
+        assert_eq!(d.lyric_mode, LyricMode::Original);
         d.key(ch('s'));
         assert!(d.shuffle);
         d.key(ch('o'));

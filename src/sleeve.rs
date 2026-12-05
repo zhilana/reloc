@@ -1,4 +1,5 @@
 use std::{
+    cell::RefCell,
     f32::consts::{PI, TAU},
     io::{Cursor, Read},
 };
@@ -10,10 +11,26 @@ use reqwest::{Url, blocking::Client};
 
 const BODY_LIMIT: usize = 4 * 1024 * 1024;
 const PIXEL_LIMIT: u64 = 4 * 1024 * 1024;
-const SAMPLE_SIDE: u32 = 320;
+const SAMPLE_SIDE: u32 = 240;
+
+#[derive(Debug, Clone, Copy)]
+struct CachedCell {
+    ch: char,
+    fg: u8,
+    bg: u8,
+}
+
+#[derive(Debug)]
+struct CachedCover {
+    kind: u8,
+    w: u16,
+    h: u16,
+    cells: Box<[CachedCell]>,
+}
 
 /// Area-sampling integral table of the actual photograph plus adaptive contrast
-/// bounds (`lo`..`hi` percentiles) for crisp monochrome darkroom rendering.
+/// bounds (`lo`..`hi` percentiles) and a 1-slot pre-rendered cell cache so steady
+/// frames blit covers in microseconds with zero per-frame allocations.
 #[derive(Debug)]
 pub struct Cover {
     width: usize,
@@ -22,6 +39,7 @@ pub struct Cover {
     lo: u8,
     hi: u8,
     sums: Box<[u32]>,
+    cache: RefCell<Option<CachedCover>>,
 }
 
 /// Interactive pose for the 3D vinyl record, turntable, and cassette deck.
@@ -246,6 +264,7 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Cover, String> {
         lo,
         hi,
         sums: sums.into_boxed_slice(),
+        cache: RefCell::new(None),
     })
 }
 
@@ -300,6 +319,43 @@ impl Cover {
             }
         }
         out
+    }
+
+    fn blit_cached(
+        &self,
+        buf: &mut Buffer,
+        mount: Rect,
+        kind: u8,
+        w: u16,
+        h: u16,
+        build: impl FnOnce() -> Box<[CachedCell]>,
+    ) {
+        let mut slot = self.cache.borrow_mut();
+        let hit = slot
+            .as_ref()
+            .is_some_and(|c| c.kind == kind && c.w == w && c.h == h);
+        if !hit {
+            *slot = Some(CachedCover {
+                kind,
+                w,
+                h,
+                cells: build(),
+            });
+        }
+        let Some(cached) = slot.as_ref() else {
+            return;
+        };
+        let wu = usize::from(w);
+        for y in 0..usize::from(h) {
+            let row = &cached.cells[y * wu..(y + 1) * wu];
+            let py = mount.y + y as u16;
+            for (x, cell) in row.iter().enumerate() {
+                buf[(mount.x + x as u16, py)]
+                    .set_char(cell.ch)
+                    .set_fg(grey(cell.fg))
+                    .set_bg(grey(cell.bg));
+            }
+        }
     }
 }
 
@@ -419,47 +475,48 @@ pub fn draw_cover_ascii_hd(f: &mut Frame, area: Rect, cover: &Cover) {
     }
     let (w, h, spine, heel, mount) = fit_sleeve(area, cover.aspect);
     let (wu, hu) = (usize::from(w), usize::from(h));
-    let grid = cover.crisp_grid(wu, hu);
     let buf = f.buffer_mut();
-    const RAMP: &[u8] = b" .'`^,:;i!l+~_-?][1)(|tfjrxnvuXYUCLQ0OZmwpqbkha*#MW&8%B@$";
-    for y in 0..hu {
-        let ym = y.saturating_sub(1);
-        let yp = (y + 1).min(hu - 1);
-        for x in 0..wu {
-            let xm = x.saturating_sub(1);
-            let xp = (x + 1).min(wu - 1);
-            let v = i32::from(grid[y * wu + x]);
-            let gx = i32::from(grid[y * wu + xp]) - i32::from(grid[y * wu + xm]);
-            let gy = i32::from(grid[yp * wu + x]) - i32::from(grid[ym * wu + x]);
-            let edge = gx * gx + gy * gy;
-            let glyph = if edge > 9000 && wu >= 12 && hu >= 6 {
-                let ax = gx.abs();
-                let ay = gy.abs();
-                if ax > ay * 2 {
-                    b'|'
-                } else if ay > ax * 2 {
-                    b'-'
-                } else if gx * gy > 0 {
-                    b'/'
+    cover.blit_cached(buf, mount, 2, w, h, || {
+        let grid = cover.crisp_grid(wu, hu);
+        const RAMP: &[u8] = b" .'`^,:;i!l+~_-?][1)(|tfjrxnvuXYUCLQ0OZmwpqbkha*#MW&8%B@$";
+        let mut cells = Vec::with_capacity(wu * hu);
+        for y in 0..hu {
+            let ym = y.saturating_sub(1);
+            let yp = (y + 1).min(hu - 1);
+            for x in 0..wu {
+                let xm = x.saturating_sub(1);
+                let xp = (x + 1).min(wu - 1);
+                let v = i32::from(grid[y * wu + x]);
+                let gx = i32::from(grid[y * wu + xp]) - i32::from(grid[y * wu + xm]);
+                let gy = i32::from(grid[yp * wu + x]) - i32::from(grid[ym * wu + x]);
+                let edge = gx * gx + gy * gy;
+                let glyph = if edge > 9000 && wu >= 12 && hu >= 6 {
+                    let ax = gx.abs();
+                    let ay = gy.abs();
+                    if ax > ay * 2 {
+                        b'|'
+                    } else if ay > ax * 2 {
+                        b'-'
+                    } else if gx * gy > 0 {
+                        b'/'
+                    } else {
+                        b'\\'
+                    }
                 } else {
-                    b'\\'
-                }
-            } else {
-                RAMP[v as usize * (RAMP.len() - 1) / 255]
-            };
-            let vu = v as u32;
-            let stock = (vu * vu * 185 / (255 * 255)) as u8;
-            let pigment = (68 + vu * 187 / 255).min(255) as u8;
-            ink(
-                buf,
-                mount.x + x as u16,
-                mount.y + y as u16,
-                glyph,
-                pigment,
-                stock,
-            );
+                    RAMP[v as usize * (RAMP.len() - 1) / 255]
+                };
+                let vu = v as u32;
+                let stock = (vu * vu * 185 / (255 * 255)) as u8;
+                let pigment = (68 + vu * 187 / 255).min(255) as u8;
+                cells.push(CachedCell {
+                    ch: char::from(glyph),
+                    fg: pigment,
+                    bg: stock,
+                });
+            }
         }
-    }
+        cells.into_boxed_slice()
+    });
     draw_jacket_edges(buf, mount, w, h, spine, heel);
 }
 
@@ -473,32 +530,36 @@ pub fn draw_cover_hd(f: &mut Frame, area: Rect, cover: &Cover) {
     }
     let (w, h, spine, heel, mount) = fit_sleeve(area, cover.aspect);
     let (wu, hu) = (usize::from(w), usize::from(h));
-    let sub_h = hu * 2;
-    let grid = cover.crisp_grid(wu, sub_h);
     let buf = f.buffer_mut();
-    for y in 0..hu {
-        let top_row = (y * 2) * wu;
-        let bot_row = (y * 2 + 1) * wu;
-        for x in 0..wu {
-            let mut top = grid[top_row + x];
-            let mut bot = grid[bot_row + x];
-            // Keep rich obsidian shadow floor so dark sleeves stay distinct from canvas.
-            top = 10 + ((u16::from(top) * 245) / 255) as u8;
-            bot = 10 + ((u16::from(bot) * 245) / 255) as u8;
-            // Subtle crisp white studio rim light along the very top-left jacket bevel.
-            if y == 0 {
-                top = top.saturating_add(16);
+    cover.blit_cached(buf, mount, 0, w, h, || {
+        let grid = cover.crisp_grid(wu, hu * 2);
+        let mut cells = Vec::with_capacity(wu * hu);
+        for y in 0..hu {
+            let top_row = (y * 2) * wu;
+            let bot_row = (y * 2 + 1) * wu;
+            for x in 0..wu {
+                let mut top = grid[top_row + x];
+                let mut bot = grid[bot_row + x];
+                // Keep rich obsidian shadow floor so dark sleeves stay distinct from canvas.
+                top = 10 + ((u16::from(top) * 245) / 255) as u8;
+                bot = 10 + ((u16::from(bot) * 245) / 255) as u8;
+                // Subtle crisp white studio rim light along the very top-left jacket bevel.
+                if y == 0 {
+                    top = top.saturating_add(16);
+                }
+                if x == 0 {
+                    top = top.saturating_add(10);
+                    bot = bot.saturating_add(10);
+                }
+                cells.push(CachedCell {
+                    ch: '▀',
+                    fg: top,
+                    bg: bot,
+                });
             }
-            if x == 0 {
-                top = top.saturating_add(10);
-                bot = bot.saturating_add(10);
-            }
-            buf[(mount.x + x as u16, mount.y + y as u16)]
-                .set_char('▀')
-                .set_fg(grey(top))
-                .set_bg(grey(bot));
         }
-    }
+        cells.into_boxed_slice()
+    });
     draw_jacket_edges(buf, mount, w, h, spine, heel);
 }
 
@@ -512,72 +573,73 @@ pub fn draw_cover_braille(f: &mut Frame, area: Rect, cover: &Cover) {
     }
     let (w, h, spine, heel, mount) = fit_sleeve(area, cover.aspect);
     let (wu, hu) = (usize::from(w), usize::from(h));
-    let sub_w = wu * 2;
-    let sub_h = hu * 4;
-    let crisp = cover.crisp_grid(sub_w, sub_h);
-    let mut err: Vec<f32> = crisp.iter().map(|&v| f32::from(v)).collect();
-    let mut bits = vec![false; sub_w * sub_h];
-
-    // Serpentine Floyd-Steinberg diffusion minimizes directional banding artifacts.
-    for sy in 0..sub_h {
-        let rev = sy & 1 == 1;
-        for step in 0..sub_w {
-            let sx = if rev { sub_w - 1 - step } else { step };
-            let idx = sy * sub_w + sx;
-            let old = err[idx].clamp(0.0, 255.0);
-            let on = old >= 118.0;
-            bits[idx] = on;
-            let quant_err = old - if on { 255.0 } else { 0.0 };
-            let dir: isize = if rev { -1 } else { 1 };
-            let nx = sx as isize + dir;
-            if nx >= 0 && (nx as usize) < sub_w {
-                err[sy * sub_w + nx as usize] += quant_err * (7.0 / 16.0);
-            }
-            if sy + 1 < sub_h {
-                let bx = sx as isize - dir;
-                if bx >= 0 && (bx as usize) < sub_w {
-                    err[(sy + 1) * sub_w + bx as usize] += quant_err * (3.0 / 16.0);
-                }
-                err[(sy + 1) * sub_w + sx] += quant_err * (5.0 / 16.0);
-                if nx >= 0 && (nx as usize) < sub_w {
-                    err[(sy + 1) * sub_w + nx as usize] += quant_err * (1.0 / 16.0);
-                }
-            }
-        }
-    }
-
-    const DOTS: [[u8; 2]; 4] = [[0x01, 0x08], [0x02, 0x10], [0x04, 0x20], [0x40, 0x80]];
     let buf = f.buffer_mut();
-    for y in 0..hu {
-        for x in 0..wu {
-            let mut mask = 0u8;
-            let mut sum = 0u32;
-            let mut max_v = 0u32;
-            for (dy, dot_row) in DOTS.iter().enumerate() {
-                for (dx, &bit) in dot_row.iter().enumerate() {
-                    let sx = x * 2 + dx;
-                    let sy = y * 4 + dy;
-                    let idx = sy * sub_w + sx;
-                    let v = u32::from(crisp[idx]);
-                    sum += v;
-                    if v > max_v {
-                        max_v = v;
+    cover.blit_cached(buf, mount, 1, w, h, || {
+        let sub_w = wu * 2;
+        let sub_h = hu * 4;
+        let crisp = cover.crisp_grid(sub_w, sub_h);
+        let mut err: Vec<f32> = crisp.iter().map(|&v| f32::from(v)).collect();
+        let mut bits = vec![false; sub_w * sub_h];
+
+        // Serpentine Floyd-Steinberg diffusion minimizes directional banding artifacts.
+        for sy in 0..sub_h {
+            let rev = sy & 1 == 1;
+            for step in 0..sub_w {
+                let sx = if rev { sub_w - 1 - step } else { step };
+                let idx = sy * sub_w + sx;
+                let old = err[idx].clamp(0.0, 255.0);
+                let on = old >= 118.0;
+                bits[idx] = on;
+                let quant_err = old - if on { 255.0 } else { 0.0 };
+                let dir: isize = if rev { -1 } else { 1 };
+                let nx = sx as isize + dir;
+                if nx >= 0 && (nx as usize) < sub_w {
+                    err[sy * sub_w + nx as usize] += quant_err * (7.0 / 16.0);
+                }
+                if sy + 1 < sub_h {
+                    let bx = sx as isize - dir;
+                    if bx >= 0 && (bx as usize) < sub_w {
+                        err[(sy + 1) * sub_w + bx as usize] += quant_err * (3.0 / 16.0);
                     }
-                    if bits[idx] {
-                        mask |= bit;
+                    err[(sy + 1) * sub_w + sx] += quant_err * (5.0 / 16.0);
+                    if nx >= 0 && (nx as usize) < sub_w {
+                        err[(sy + 1) * sub_w + nx as usize] += quant_err * (1.0 / 16.0);
                     }
                 }
             }
-            let avg = sum / 8;
-            let ch = char::from_u32(0x2800 + u32::from(mask)).unwrap_or(' ');
-            let bg = (10 + avg * avg * 112 / (255 * 255)) as u8;
-            let fg = (105 + max_v * 150 / 255).min(255) as u8;
-            buf[(mount.x + x as u16, mount.y + y as u16)]
-                .set_char(ch)
-                .set_fg(grey(fg))
-                .set_bg(grey(bg));
         }
-    }
+
+        const DOTS: [[u8; 2]; 4] = [[0x01, 0x08], [0x02, 0x10], [0x04, 0x20], [0x40, 0x80]];
+        let mut cells = Vec::with_capacity(wu * hu);
+        for y in 0..hu {
+            for x in 0..wu {
+                let mut mask = 0u8;
+                let mut sum = 0u32;
+                let mut max_v = 0u32;
+                for (dy, dot_row) in DOTS.iter().enumerate() {
+                    for (dx, &bit) in dot_row.iter().enumerate() {
+                        let sx = x * 2 + dx;
+                        let sy = y * 4 + dy;
+                        let idx = sy * sub_w + sx;
+                        let v = u32::from(crisp[idx]);
+                        sum += v;
+                        if v > max_v {
+                            max_v = v;
+                        }
+                        if bits[idx] {
+                            mask |= bit;
+                        }
+                    }
+                }
+                let avg = sum / 8;
+                let ch = char::from_u32(0x2800 + u32::from(mask)).unwrap_or(' ');
+                let bg = (10 + avg * avg * 112 / (255 * 255)) as u8;
+                let fg = (105 + max_v * 150 / 255).min(255) as u8;
+                cells.push(CachedCell { ch, fg, bg });
+            }
+        }
+        cells.into_boxed_slice()
+    });
     draw_jacket_edges(buf, mount, w, h, spine, heel);
 }
 
@@ -1509,23 +1571,10 @@ pub fn draw_sparkles(f: &mut Frame, area: Rect, frame: usize, void_bg: Color, en
     let t = (frame % 10_000) as f32 * 0.085;
     let boost = (energy * 48.0).min(48.0);
     for y in area.y..area.bottom() {
+        let hy = u32::from(y).wrapping_mul(668_265_263);
         for x in area.x..area.right() {
-            if buf[(x, y)].symbol() != " " || buf[(x, y)].bg != void_bg {
-                continue;
-            }
-            // Keep inter-word gaps and label edges pristine: require blank VOID neighbors.
-            let left_blank =
-                x == area.x || (buf[(x - 1, y)].symbol() == " " && buf[(x - 1, y)].bg == void_bg);
-            let right_blank = x + 1 >= area.right()
-                || (buf[(x + 1, y)].symbol() == " " && buf[(x + 1, y)].bg == void_bg);
-            if !left_blank || !right_blank {
-                continue;
-            }
-            let cell = &mut buf[(x, y)];
-            // Deterministic fast spatial hash for organic sparse distribution (~2.6%).
-            let mut h = u32::from(x)
-                .wrapping_mul(374_761_393)
-                .wrapping_add(u32::from(y).wrapping_mul(668_265_263));
+            // Hash first: rejects ~97.4% of cells with 3 integer ops before touching `buf`.
+            let mut h = u32::from(x).wrapping_mul(374_761_393).wrapping_add(hy);
             h = (h ^ (h >> 13)).wrapping_mul(1_274_126_177);
             h ^= h >> 16;
             let bucket = h % 1000;
@@ -1537,6 +1586,17 @@ pub fn draw_sparkles(f: &mut Frame, area: Rect, frame: usize, void_bg: Color, en
             let wave = (t * speed + phase).sin() * 0.5 + 0.5;
             let twinkle = wave * wave * wave; // soft pause, brief delicate glint
             if twinkle < 0.06 {
+                continue;
+            }
+            if buf[(x, y)].bg != void_bg || buf[(x, y)].symbol() != " " {
+                continue;
+            }
+            // Keep inter-word gaps and label edges pristine: require blank VOID neighbors.
+            let left_blank =
+                x == area.x || (buf[(x - 1, y)].bg == void_bg && buf[(x - 1, y)].symbol() == " ");
+            let right_blank = x + 1 >= area.right()
+                || (buf[(x + 1, y)].bg == void_bg && buf[(x + 1, y)].symbol() == " ");
+            if !left_blank || !right_blank {
                 continue;
             }
             let (sym, lum) = if bucket < 3 && twinkle > 0.72 {
@@ -1551,7 +1611,10 @@ pub fn draw_sparkles(f: &mut Frame, area: Rect, frame: usize, void_bg: Color, en
             } else {
                 (".", (38.0 + twinkle * 84.0 + boost * 0.45).min(150.0) as u8)
             };
-            cell.set_symbol(sym).set_fg(grey(lum)).set_bg(void_bg);
+            buf[(x, y)]
+                .set_symbol(sym)
+                .set_fg(grey(lum))
+                .set_bg(void_bg);
         }
     }
 }

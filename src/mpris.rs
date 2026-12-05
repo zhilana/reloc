@@ -368,13 +368,27 @@ mod imp {
     }
 
     pub struct Mpris {
+        started: bool,
         tx: Option<Sender<MprisState>>,
-        rx: Receiver<MprisCmd>,
+        rx: Option<Receiver<MprisCmd>>,
         last: MprisState,
     }
 
     impl Mpris {
         pub fn new() -> Self {
+            Self {
+                started: false,
+                tx: None,
+                rx: None,
+                last: MprisState::default(),
+            }
+        }
+
+        fn start(&mut self) {
+            if self.started {
+                return;
+            }
+            self.started = true;
             let (cmd_tx, cmd_rx) = mpsc::channel();
             let (state_tx, state_rx) = mpsc::channel::<MprisState>();
             let shared = Arc::new(RwLock::new(MprisState::default()));
@@ -443,25 +457,73 @@ mod imp {
                 }
             });
 
-            Self {
-                tx: Some(state_tx),
-                rx: cmd_rx,
-                last: MprisState::default(),
-            }
+            self.tx = Some(state_tx);
+            self.rx = Some(cmd_rx);
         }
 
         pub fn sync(&mut self, deck: &Deck) {
-            let next = MprisState::from_deck(deck);
-            // Send whenever metadata/state changes or position moves by >= 0.5s.
-            let pos_moved = (next.position_us - self.last.position_us).abs() >= 500_000;
-            let other_changed = next.status != self.last.status
-                || next.track_id != self.last.track_id
-                || next.length_us != self.last.length_us
-                || (next.volume - self.last.volume).abs() > 0.005
-                || next.shuffle != self.last.shuffle
-                || next.loop_status != self.last.loop_status
-                || next.can_go_next != self.last.can_go_next;
+            if !self.started {
+                if !deck.live {
+                    return;
+                }
+                self.start();
+            }
+            let Some(_) = self.tx else {
+                return;
+            };
+            // Compare borrowed fields first so steady frames allocate zero Strings.
+            let (
+                status,
+                track_id,
+                length_us,
+                position_us,
+                volume,
+                shuffle,
+                loop_status,
+                can_go_next,
+            ) = if !deck.live {
+                ("Stopped", "", 0i64, 0i64, 0.8f64, false, "None", false)
+            } else {
+                let now = deck.now();
+                let status = match deck.sound.state {
+                    State::Playing => "Playing",
+                    State::Paused | State::Loading => "Paused",
+                    _ => "Stopped",
+                };
+                let dur_secs = if deck.sound.duration > 0. {
+                    deck.sound.duration
+                } else {
+                    now.and_then(|t| t.duration_secs)
+                        .map(f64::from)
+                        .unwrap_or(0.)
+                };
+                let loop_status = match deck.repeat {
+                    Repeat::Off => "None",
+                    Repeat::All => "Playlist",
+                    Repeat::One => "Track",
+                };
+                (
+                    status,
+                    now.map(|t| t.video_id.as_str()).unwrap_or(""),
+                    (dur_secs * 1_000_000.0).round() as i64,
+                    (deck.sound.elapsed.max(0.) * 1_000_000.0).round() as i64,
+                    (deck.sound.volume.clamp(0, 100) as f64) / 100.0,
+                    deck.shuffle,
+                    loop_status,
+                    !deck.queue.tracks.is_empty(),
+                )
+            };
+            let pos_moved = (position_us - self.last.position_us).abs() >= 500_000;
+            let other_changed = status != self.last.status
+                || track_id != self.last.track_id
+                || length_us != self.last.length_us
+                || (volume - self.last.volume).abs() > 0.005
+                || shuffle != self.last.shuffle
+                || loop_status != self.last.loop_status
+                || can_go_next != self.last.can_go_next
+                || deck.live != self.last.can_control;
             if other_changed || pos_moved {
+                let next = MprisState::from_deck(deck);
                 if let Some(tx) = &self.tx {
                     if tx.send(next.clone()).is_err() {
                         self.tx = None;
@@ -472,7 +534,7 @@ mod imp {
         }
 
         pub fn try_recv(&self) -> Option<MprisCmd> {
-            self.rx.try_recv().ok()
+            self.rx.as_ref()?.try_recv().ok()
         }
     }
 }

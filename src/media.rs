@@ -80,25 +80,39 @@ impl<J: Send + 'static, T: Send + 'static> Lane<J, T> {
             .find(|e| e.variant == variant && e.id == id)
             .map(|e| &e.data)
     }
-    fn want(&mut self, id: &str, variant: bool, job: impl FnOnce() -> J) {
+    fn want(
+        &mut self,
+        client: &mut Option<Result<Client, ()>>,
+        id: &str,
+        variant: bool,
+        job: impl FnOnce() -> J,
+    ) {
         if self.busy || self.get(id, variant).is_some() {
             return;
         }
         let load = self.load;
         let w = self.worker.get_or_insert_with(|| {
+            // Share ONE Arc-backed reqwest::blocking::Client across both media lanes
+            // so we never spawn duplicate tokio runtimes or TLS root-cert stores.
+            let shared = client
+                .get_or_insert_with(|| {
+                    Client::builder()
+                        .connect_timeout(Duration::from_secs(4))
+                        .timeout(Duration::from_secs(10))
+                        .pool_max_idle_per_host(2)
+                        .redirect(reqwest::redirect::Policy::none())
+                        .user_agent(concat!("Reloc/", env!("CARGO_PKG_VERSION")))
+                        .build()
+                        .map_err(|_| ())
+                })
+                .clone();
             let (tx, work) = mpsc::channel::<Request<J>>();
             let (done, rx) = mpsc::channel();
             thread::spawn(move || {
-                let client = Client::builder()
-                    .connect_timeout(Duration::from_secs(4))
-                    .timeout(Duration::from_secs(10))
-                    .redirect(reqwest::redirect::Policy::none())
-                    .user_agent(concat!("Reloc/", env!("CARGO_PKG_VERSION")))
-                    .build();
                 for r in work {
-                    let data = match &client {
+                    let data = match &shared {
                         Ok(c) => load(c, &r.id, r.job),
-                        Err(_) => Err("Media client unavailable.".into()),
+                        Err(()) => Err("Media client unavailable.".into()),
                     };
                     if done
                         .send((
@@ -136,6 +150,7 @@ impl<J: Send + 'static, T: Send + 'static> Lane<J, T> {
 }
 
 pub struct Media {
+    client: Option<Result<Client, ()>>,
     covers: Lane<(), Cover>,
     lyrics: Lane<(Track, Option<u32>), Lyrics>,
     epoch: u64,
@@ -144,8 +159,9 @@ pub struct Media {
 impl Media {
     pub fn new() -> Self {
         Self {
-            covers: Lane::new(36, |c, url, ()| sleeve::fetch(c, url)),
-            lyrics: Lane::new(16, |c, _, (t, d)| lyrics::lookup(c, &t, d)),
+            client: None,
+            covers: Lane::new(16, |c, url, ()| sleeve::fetch(c, url)),
+            lyrics: Lane::new(12, |c, _, (t, d)| lyrics::lookup(c, &t, d)),
             epoch: 0,
             retry: 0,
         }
@@ -181,12 +197,12 @@ impl Media {
             }
         }
         if let Some(url) = d.focus_cover() {
-            self.covers.want(url, false, || ());
+            self.covers.want(&mut self.client, url, false, || ());
         }
         if !d.lyrics_open && !d.zen && d.page == Page::Albums && !self.covers.busy {
             for i in d.album_window(width) {
                 if let Some(url) = d.albums[i].cover.as_deref() {
-                    self.covers.want(url, false, || ());
+                    self.covers.want(&mut self.client, url, false, || ());
                 }
                 if self.covers.busy {
                     break;
@@ -208,7 +224,8 @@ impl Media {
                     Some(Ok(Lyrics::Synced(_)))
                 );
             if !already_synced {
-                self.lyrics.want(&t.video_id, has_dur, || (t.clone(), dur));
+                self.lyrics
+                    .want(&mut self.client, &t.video_id, has_dur, || (t.clone(), dur));
             }
         }
     }
@@ -254,7 +271,8 @@ mod tests {
         .unwrap();
         lane.poll();
         assert!(lane.get("secret song", false).is_none());
-        lane.want("next song", false, || ());
+        let mut client = None;
+        lane.want(&mut client, "next song", false, || ());
         assert!(lane.busy);
     }
 }

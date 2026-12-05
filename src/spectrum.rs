@@ -3,11 +3,45 @@
 //! on stop/drop or parent death (`PR_SET_PDEATHSIG`), and falls back cleanly to
 //! `None` whenever no live audio tap is available.
 
-use std::f32::consts::TAU;
+use std::{f32::consts::TAU, sync::OnceLock};
 
 pub const BANDS: usize = 32;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 const FFT_N: usize = 512;
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+struct FftTables {
+    hann: [f32; FFT_N],
+    bins: [(usize, usize, f32); BANDS],
+    inv_ln25: f32,
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn fft_tables() -> &'static FftTables {
+    static TABLES: OnceLock<FftTables> = OnceLock::new();
+    TABLES.get_or_init(|| {
+        let mut hann = [0.0f32; FFT_N];
+        for (i, slot) in hann.iter_mut().enumerate() {
+            *slot = 0.5 * (1.0 - (TAU * i as f32 / (FFT_N - 1) as f32).cos());
+        }
+        let max_bin = FFT_N / 2;
+        let max_f = (max_bin - 1) as f32;
+        let mut bins = [(1usize, 2usize, 1.0f32); BANDS];
+        for (b, slot) in bins.iter_mut().enumerate() {
+            let lo = max_f.powf(b as f32 / BANDS as f32).floor() as usize;
+            let hi = (max_f.powf((b + 1) as f32 / BANDS as f32))
+                .ceil()
+                .max((lo + 1) as f32) as usize;
+            let tilt = 1.0 + (b as f32 / BANDS as f32) * 1.35;
+            *slot = (lo.max(1), hi.min(max_bin), tilt);
+        }
+        FftTables {
+            hann,
+            bins,
+            inv_ln25: 1.0 / (25.0f32).ln(),
+        }
+    })
+}
 
 /// Pure-Rust in-place radix-2 Cooley-Tukey FFT (N must be power of 2).
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -55,39 +89,30 @@ fn fft_radix2(re: &mut [f32], im: &mut [f32]) {
 }
 
 /// Convert a 512-sample mono PCM slice (-1.0..1.0) into 32 log-spaced bands (0.0..1.0).
+/// Uses precomputed Hann window & bin edges and defers `sqrt()` to one call per band.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn analyze_frame(pcm: &[f32; FFT_N]) -> [f32; BANDS] {
+    let tbl = fft_tables();
     let mut re = [0.0f32; FFT_N];
     let mut im = [0.0f32; FFT_N];
     for i in 0..FFT_N {
-        // Hann window prevents spectral leakage across frequency bins.
-        let win = 0.5 * (1.0 - (TAU * i as f32 / (FFT_N - 1) as f32).cos());
-        re[i] = pcm[i] * win;
+        re[i] = pcm[i] * tbl.hann[i];
     }
     fft_radix2(&mut re, &mut im);
 
-    let max_bin = FFT_N / 2;
+    let inv_norm = 1.0 / (FFT_N as f32 * 0.25);
     let mut out = [0.0f32; BANDS];
-    let min_f = 1.0f32;
-    let max_f = (max_bin - 1) as f32;
-    let ratio = max_f / min_f;
-
     for (b, slot) in out.iter_mut().enumerate() {
-        let lo = (min_f * ratio.powf(b as f32 / BANDS as f32)).floor() as usize;
-        let hi = (min_f * ratio.powf((b + 1) as f32 / BANDS as f32))
-            .ceil()
-            .max((lo + 1) as f32) as usize;
-        let hi = hi.min(max_bin);
-        let mut peak = 0.0f32;
+        let (lo, hi, tilt) = tbl.bins[b];
+        let mut peak_sq = 0.0f32;
         for k in lo..hi {
-            let mag = (re[k] * re[k] + im[k] * im[k]).sqrt() / (FFT_N as f32 * 0.25);
-            if mag > peak {
-                peak = mag;
+            let mag_sq = re[k] * re[k] + im[k] * im[k];
+            if mag_sq > peak_sq {
+                peak_sq = mag_sq;
             }
         }
-        // Subtle treble tilt so vocals and cymbals look balanced alongside bass.
-        let tilt = 1.0 + (b as f32 / BANDS as f32) * 1.35;
-        let db = (1.0 + peak * tilt * 24.0).ln() / (25.0f32).ln();
+        let peak = peak_sq.sqrt() * inv_norm;
+        let db = (1.0 + peak * tilt * 24.0).ln() * tbl.inv_ln25;
         *slot = db.clamp(0.0, 1.0);
     }
     out
@@ -150,10 +175,10 @@ mod imp {
             let mut cmd = Command::new("parec");
             cmd.args([
                 "--format=s16le",
-                "--rate=22050",
+                "--rate=16000",
                 "--channels=1",
                 "--device=@DEFAULT_MONITOR@",
-                "--latency-msec=25",
+                "--latency-msec=50",
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -182,9 +207,15 @@ mod imp {
             let handle = thread::spawn(move || {
                 let mut raw = [0u8; FFT_N * 2];
                 let mut pcm = [0.0f32; FFT_N];
+                let mut skip = false;
                 while !stop_c.load(Ordering::Relaxed) {
                     if stdout.read_exact(&mut raw).is_err() {
                         break;
+                    }
+                    // Analyze every other 32ms chunk (~15.6 Hz) to match terminal refresh rate.
+                    skip = !skip;
+                    if skip {
+                        continue;
                     }
                     let mut energy = 0.0f32;
                     for (i, chunk) in raw.chunks_exact(2).enumerate() {
@@ -192,10 +223,10 @@ mod imp {
                         pcm[i] = s;
                         energy += s * s;
                     }
-                    let rms = (energy / FFT_N as f32).sqrt();
-                    let next = analyze_frame(&pcm);
-                    if let Ok(mut g) = shared.lock() {
-                        if rms > 0.0008 {
+                    let rms_sq = energy / FFT_N as f32;
+                    if rms_sq > 0.0008 * 0.0008 {
+                        let next = analyze_frame(&pcm);
+                        if let Ok(mut g) = shared.lock() {
                             let frame_max = next.iter().copied().fold(0.15f32, f32::max);
                             g.peak = (g.peak * 0.96).max(frame_max).clamp(0.2, 1.0);
                             for i in 0..BANDS {
@@ -209,10 +240,10 @@ mod imp {
                                 };
                             }
                             g.live_at = Some(Instant::now());
-                        } else {
-                            for b in &mut g.bands {
-                                *b *= 0.75;
-                            }
+                        }
+                    } else if let Ok(mut g) = shared.lock() {
+                        for b in &mut g.bands {
+                            *b *= 0.72;
                         }
                     }
                 }

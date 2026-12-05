@@ -111,6 +111,122 @@ impl ArtMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LyricMode {
+    #[default]
+    Original,
+    Coding,
+    Word,
+}
+
+impl LyricMode {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Original => Self::Coding,
+            Self::Coding => Self::Word,
+            Self::Word => Self::Original,
+        }
+    }
+
+    pub fn pill(self) -> &'static str {
+        match self {
+            Self::Original => "Original",
+            Self::Coding => "Coding",
+            Self::Word => "Word",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Original => "Lyrics: Original",
+            Self::Coding => "Lyrics: Coding",
+            Self::Word => "Lyrics: Word by word",
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Original => "original",
+            Self::Coding => "coding",
+            Self::Word => "word",
+        }
+    }
+
+    fn from_str(s: &str) -> Self {
+        match s {
+            "coding" => Self::Coding,
+            "word" => Self::Word,
+            _ => Self::Original,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CodeLang {
+    #[default]
+    Rust,
+    Python,
+    JavaScript,
+}
+
+impl CodeLang {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Rust => Self::Python,
+            Self::Python => Self::JavaScript,
+            Self::JavaScript => Self::Rust,
+        }
+    }
+
+    pub fn pill(self) -> &'static str {
+        match self {
+            Self::Rust => "Rust",
+            Self::Python => "Python",
+            Self::JavaScript => "JS",
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Rust => "rust",
+            Self::Python => "python",
+            Self::JavaScript => "javascript",
+        }
+    }
+
+    pub fn ext(self) -> &'static str {
+        match self {
+            Self::Rust => "rs",
+            Self::Python => "py",
+            Self::JavaScript => "js",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Rust => "Code language: Rust",
+            Self::Python => "Code language: Python",
+            Self::JavaScript => "Code language: JavaScript",
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Rust => "rust",
+            Self::Python => "python",
+            Self::JavaScript => "js",
+        }
+    }
+
+    fn from_str(s: &str) -> Self {
+        match s {
+            "python" | "py" => Self::Python,
+            "js" | "javascript" => Self::JavaScript,
+            _ => Self::Rust,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SavedState {
     pub volume: i32,
@@ -119,6 +235,8 @@ pub struct SavedState {
     pub repeat: Repeat,
     pub autoplay: bool,
     pub art_mode: ArtMode,
+    pub lyric_mode: LyricMode,
+    pub code_lang: CodeLang,
     pub search_history: Vec<String>,
     pub lyric_offsets: HashMap<String, i64>,
     pub queue: Vec<Track>,
@@ -134,6 +252,8 @@ impl Default for SavedState {
             repeat: Repeat::Off,
             autoplay: true,
             art_mode: ArtMode::Hd,
+            lyric_mode: LyricMode::Original,
+            code_lang: CodeLang::Rust,
             search_history: Vec::new(),
             lyric_offsets: HashMap::new(),
             queue: Vec::new(),
@@ -239,6 +359,12 @@ fn load_from(path: &Path) -> SavedState {
             parsed
         };
     }
+    if let Some(lm) = v["lyric_mode"].as_str() {
+        s.lyric_mode = LyricMode::from_str(lm);
+    }
+    if let Some(cl) = v["code_lang"].as_str() {
+        s.code_lang = CodeLang::from_str(cl);
+    }
     if let Some(arr) = v["search_history"].as_array() {
         for item in arr.iter().take(MAX_HISTORY) {
             if let Some(q) = item.as_str().map(str::trim).filter(|q| !q.is_empty()) {
@@ -323,6 +449,8 @@ fn save_to(path: &Path, state: &SavedState) -> std::io::Result<()> {
         "repeat": state.repeat.as_str(),
         "autoplay": state.autoplay,
         "art_mode": state.art_mode.as_str(),
+        "lyric_mode": state.lyric_mode.as_str(),
+        "code_lang": state.code_lang.as_str(),
         "search_history": state.search_history,
         "lyric_offsets": state.lyric_offsets,
         "queue": queue,
@@ -357,6 +485,8 @@ mod tests {
         s.repeat = Repeat::One;
         s.autoplay = false;
         s.art_mode = ArtMode::Braille;
+        s.lyric_mode = LyricMode::Coding;
+        s.code_lang = CodeLang::Python;
         s.record_search("Tulus");
         s.record_search("Hindia");
         s.record_search("tulus");
@@ -378,6 +508,8 @@ mod tests {
         assert_eq!(loaded.repeat, Repeat::One);
         assert!(!loaded.autoplay);
         assert_eq!(loaded.art_mode, ArtMode::Braille);
+        assert_eq!(loaded.lyric_mode, LyricMode::Coding);
+        assert_eq!(loaded.code_lang, CodeLang::Python);
         assert_eq!(loaded.search_history, ["tulus", "Hindia"]);
         assert_eq!(loaded.offset("abcdefghijk"), -750);
         assert_eq!(loaded.queue.len(), 1);

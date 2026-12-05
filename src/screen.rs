@@ -4,7 +4,7 @@ use crate::{
     lyrics::{self, Cue, Lyrics},
     media::Media,
     sleeve,
-    state::Repeat,
+    state::{CodeLang, LyricMode, Repeat},
 };
 use ratatui::{
     Frame,
@@ -56,6 +56,10 @@ pub enum Action {
     ToggleShuffle,
     CycleRepeat,
     ToggleAutoplay,
+    SetLyricMode(LyricMode),
+    CycleLyricMode,
+    SetCodeLang(CodeLang),
+    CycleCodeLang,
     Retry,
 }
 
@@ -65,7 +69,7 @@ pub struct Hit {
     pub action: Action,
 }
 
-fn push_hit(hits: &mut Vec<Hit>, area: Rect, action: Action) {
+pub(crate) fn push_hit(hits: &mut Vec<Hit>, area: Rect, action: Action) {
     if !area.is_empty() {
         hits.push(Hit { area, action });
     }
@@ -122,7 +126,7 @@ fn format_secs(secs: Option<u32>) -> String {
     }
 }
 
-fn clip(s: &str, max_cells: usize) -> String {
+pub(crate) fn clip(s: &str, max_cells: usize) -> String {
     if max_cells == 0 {
         return String::new();
     }
@@ -147,7 +151,7 @@ fn clip(s: &str, max_cells: usize) -> String {
     out
 }
 
-fn wrap_lines(text: &str, max_cells: usize) -> Vec<String> {
+pub(crate) fn wrap_lines(text: &str, max_cells: usize) -> Vec<String> {
     if max_cells == 0 {
         return Vec::new();
     }
@@ -343,7 +347,7 @@ fn active_lyric_spans(
 }
 
 /// Breathing monochrome orbs for lyric intros and instrumental interludes.
-fn interlude_orb_spans(
+pub(crate) fn interlude_orb_spans(
     frame: usize,
     until_next_ms: Option<u64>,
     energy: f32,
@@ -391,7 +395,7 @@ fn interlude_orb_spans(
 }
 
 /// Delicate centered monochrome progress hairline beneath the active synced lyric cue.
-fn lyric_cue_hairline(
+pub(crate) fn lyric_cue_hairline(
     width: usize,
     elapsed_ms: u64,
     cue_ms: u64,
@@ -1932,10 +1936,80 @@ fn draw_lyrics_canvas(
         );
     }
 
+    // Minimal clickable lyric mode & coding language chips in the top bar.
+    let mut cx = top.x + left_used;
+    let right_limit = if tw > 0 {
+        top.right().saturating_sub(tw + 2)
+    } else {
+        top.right()
+    };
+    let modes = [LyricMode::Original, LyricMode::Coding, LyricMode::Word];
+    let full_modes_w: u16 = modes.iter().map(|m| m.pill().width() as u16 + 2).sum();
+    if cx + full_modes_w <= right_limit {
+        for mode in modes {
+            let lbl = format!(" {} ", mode.pill());
+            let mw = lbl.width() as u16;
+            let r = Rect::new(cx, top.y, mw, 1);
+            let st = if d.lyric_mode == mode {
+                bold(WHITE).bg(WELL)
+            } else {
+                fg(ASH).bg(VOID)
+            };
+            f.render_widget(Paragraph::new(lbl).style(st), r);
+            push_hit(hits, r, Action::SetLyricMode(mode));
+            cx += mw;
+        }
+    } else {
+        let lbl = format!(" {} ", d.lyric_mode.pill());
+        let mw = lbl.width() as u16;
+        if cx + mw <= right_limit {
+            let r = Rect::new(cx, top.y, mw, 1);
+            f.render_widget(Paragraph::new(lbl).style(bold(WHITE).bg(WELL)), r);
+            push_hit(hits, r, Action::CycleLyricMode);
+            cx += mw;
+        }
+    }
+
+    if d.lyric_mode == LyricMode::Coding {
+        let langs = [CodeLang::Rust, CodeLang::Python, CodeLang::JavaScript];
+        let full_langs_w: u16 = 3 + langs
+            .iter()
+            .map(|l| l.pill().width() as u16 + 2)
+            .sum::<u16>();
+        if cx + full_langs_w <= right_limit {
+            f.render_widget(
+                Paragraph::new(" │ ").style(fg(HAIRLINE).bg(VOID)),
+                Rect::new(cx, top.y, 3, 1),
+            );
+            cx += 3;
+            for lang in langs {
+                let lbl = format!(" {} ", lang.pill());
+                let lw = lbl.width() as u16;
+                let r = Rect::new(cx, top.y, lw, 1);
+                let st = if d.code_lang == lang {
+                    pill_active()
+                } else {
+                    fg(ASH).bg(VOID)
+                };
+                f.render_widget(Paragraph::new(lbl).style(st), r);
+                push_hit(hits, r, Action::SetCodeLang(lang));
+                cx += lw;
+            }
+        } else {
+            let lbl = format!(" {} ", d.code_lang.pill());
+            let lw = lbl.width() as u16;
+            if cx + 1 + lw <= right_limit {
+                let r = Rect::new(cx + 1, top.y, lw, 1);
+                f.render_widget(Paragraph::new(lbl).style(pill_active()), r);
+                push_hit(hits, r, Action::CycleCodeLang);
+            }
+        }
+    }
+
     if inner.height < 3 {
         return;
     }
-    if show_back {
+    if show_back || d.lyric_mode == LyricMode::Coding {
         hline(f, Rect::new(inner.x, inner.y + 1, inner.width, 1));
     }
     let canvas = Rect::new(inner.x, inner.y + 2, inner.width, inner.height - 2);
@@ -2000,11 +2074,25 @@ fn draw_lyrics_canvas(
             );
         }
         Some(Ok(Lyrics::Synced(cues))) => {
-            draw_synced_lyrics(f, canvas, d, cues, hits);
+            let pos_ms = if d.now().is_some() {
+                effective_lyric_ms(d)
+            } else {
+                0
+            };
+            match d.lyric_mode {
+                LyricMode::Original => draw_synced_lyrics(f, canvas, d, cues, hits),
+                LyricMode::Coding => {
+                    crate::lyric_view::draw_coding_synced(f, canvas, d, cues, pos_ms, hits)
+                }
+                LyricMode::Word => {
+                    crate::lyric_view::draw_word_synced(f, canvas, d, cues, pos_ms, hits)
+                }
+            }
         }
-        Some(Ok(Lyrics::Plain(lines))) => {
-            draw_plain_lyrics(f, canvas, d, lines);
-        }
+        Some(Ok(Lyrics::Plain(lines))) => match d.lyric_mode {
+            LyricMode::Coding => crate::lyric_view::draw_coding_plain(f, canvas, d, lines),
+            LyricMode::Original | LyricMode::Word => draw_plain_lyrics(f, canvas, d, lines),
+        },
     }
 }
 
@@ -2117,8 +2205,10 @@ fn draw_zen(
 
     let hint = if !d.status.is_empty() {
         d.status.as_str()
+    } else if d.lyric_mode == LyricMode::Coding {
+        "Esc exit zen  ·  T lyric style  ·  E code lang  ·  V art  ·  [ / ] sync"
     } else {
-        "Esc exit zen  ·  Space play  ·  V art mode  ·  [ / ] sync  ·  H like"
+        "Esc exit zen  ·  Space play  ·  T lyric style  ·  V art  ·  [ / ] sync"
     };
     f.render_widget(
         Paragraph::new(clip(hint, sections[2].width.saturating_sub(4) as usize))
@@ -2651,8 +2741,12 @@ fn draw_help(f: &mut Frame, area: Rect, hits: &mut Vec<Hit>) {
             "Like · add / remove / clear queue (D dismisses radio)",
         ),
         (
-            "Y  [ / ]  \\",
-            "Lyrics · adjust sync ±0.25s · reset offset · Home snap",
+            "Y   T   E",
+            "Lyrics · cycle Original / Coding / Word · Rust / Python / JS",
+        ),
+        (
+            "[ / ]   \\",
+            "Adjust lyric sync ±0.25s · reset offset · Home snap",
         ),
         ("Left / Right", "Browse albums or seek 5s"),
         ("+ / -   R", "Volume · reload media"),
@@ -2711,8 +2805,10 @@ fn draw_footer(f: &mut Frame, area: Rect, d: &Deck) {
         "Enter sign in  ·  I import JSON  ·  M motion  ·  Q quit"
     } else if d.help {
         "Esc close  ·  Q quit"
+    } else if d.lyrics_open && d.lyric_mode == LyricMode::Coding {
+        "T lyric style  ·  E language (Rust/Py/JS)  ·  Click line seek  ·  [ / ] sync  ·  Esc back"
     } else if d.lyrics_open {
-        "Click line to seek  ·  [ / ] sync offset  ·  Z zen  ·  Esc close"
+        "T lyric style  ·  Click line to seek  ·  [ / ] sync  ·  Z zen  ·  Esc close"
     } else if d.page == Page::Albums {
         "Left/Right browse  ·  Enter open  ·  V art  ·  / search"
     } else if d.page == Page::Queue {
@@ -3207,5 +3303,142 @@ mod tests {
         ];
         let (b3, _) = render_buf(118, 30, &d_lib, &m);
         assert_pure_monochrome(&b3);
+    }
+
+    #[test]
+    fn coding_and_word_lyric_modes_stay_monochrome_and_type_from_zero() {
+        let mut d = Deck::new_for_test();
+        d.live = true;
+        d.busy = false;
+        d.lyrics_open = true;
+        d.frame = 12;
+        d.queue.tracks.push(Track {
+            video_id: "abcdefghijk".into(),
+            title: "Midnight Groove".into(),
+            artist: "Mono Trio".into(),
+            album: Some("Darkroom".into()),
+            cover: None,
+            duration_secs: Some(180),
+        });
+        d.queue.current = Some(0);
+        d.sound.state = State::Playing;
+        d.sound.duration = 180.0;
+        d.status.clear();
+
+        let mut m = Media::new();
+        m.seed_sheet(
+            &d,
+            Lyrics::Synced(vec![
+                Cue {
+                    ms: 60000,
+                    text: "Shadows drift across the spinning vinyl".into(),
+                },
+                Cue {
+                    ms: 66000,
+                    text: "Needle drops softly into silver grooves".into(),
+                },
+                Cue {
+                    ms: 72000,
+                    text: "Every quiet note echoes through the night".into(),
+                },
+                Cue {
+                    ms: 79000,
+                    text: "Wait for the chorus in monochrome light".into(),
+                },
+                Cue {
+                    ms: 85000,
+                    text: "".into(),
+                },
+                Cue {
+                    ms: 90000,
+                    text: "Stillness remains when the tonearm lifts".into(),
+                },
+            ]),
+        );
+
+        // 1. Original mode
+        d.lyric_mode = LyricMode::Original;
+        d.sound.elapsed = 74.8;
+        let (b_orig, h_orig) = render_buf(122, 28, &d, &m);
+        assert_pure_monochrome(&b_orig);
+        assert!(
+            h_orig
+                .iter()
+                .any(|h| h.action == Action::SetLyricMode(LyricMode::Coding))
+        );
+
+        // 2. Coding · Rust mid-typing from 0 (at 72.0 -> 73.9s, ~35% into cue 2)
+        d.lyric_mode = LyricMode::Coding;
+        d.code_lang = CodeLang::Rust;
+        d.sound.elapsed = 73.9;
+        let (b_rs_mid, h_rs) = render_buf(122, 28, &d, &m);
+        assert_pure_monochrome(&b_rs_mid);
+        let rs_txt = text_of(&b_rs_mid);
+        assert!(rs_txt.contains("midnight_groove.rs"));
+        assert!(rs_txt.contains("INSERT"));
+        assert!(rs_txt.contains("fn midnight_groove"));
+        assert!(!rs_txt.contains("through the night")); // still typing from 0!
+        assert!(h_rs.iter().any(|h| h.action == Action::SeekLyric(72000)));
+        assert!(
+            h_rs.iter()
+                .any(|h| h.action == Action::SetCodeLang(CodeLang::Python))
+        );
+
+        // Coding · Rust at cue start (elapsed == 72.0s) starts at 0 chars typed!
+        d.sound.elapsed = 72.0;
+        let (b_rs_zero, _) = render_buf(122, 28, &d, &m);
+        assert_pure_monochrome(&b_rs_zero);
+        let zero_txt = text_of(&b_rs_zero);
+        assert!(!zero_txt.contains("Every quiet note"));
+
+        // 3. Coding · Python
+        d.code_lang = CodeLang::Python;
+        d.sound.elapsed = 74.9;
+        let (b_py, _) = render_buf(122, 28, &d, &m);
+        assert_pure_monochrome(&b_py);
+        let py_txt = text_of(&b_py);
+        assert!(py_txt.contains("midnight_groove.py") && py_txt.contains("def midnight_groove"));
+
+        // 4. Coding · JavaScript
+        d.code_lang = CodeLang::JavaScript;
+        d.sound.elapsed = 75.4;
+        let (b_js, _) = render_buf(122, 28, &d, &m);
+        assert_pure_monochrome(&b_js);
+        let js_txt = text_of(&b_js);
+        assert!(
+            js_txt.contains("midnight_groove.js")
+                && js_txt.contains("async function midnightGroove")
+        );
+
+        // Coding · Plain lyrics must stay honest READONLY with zero seek hits
+        let mut mp = Media::new();
+        mp.seed_sheet(
+            &d,
+            Lyrics::Plain(vec![
+                "Untimed code line one".into(),
+                "Untimed line two".into(),
+            ]),
+        );
+        let (b_plain, h_plain) = render_buf(122, 28, &d, &mp);
+        assert_pure_monochrome(&b_plain);
+        assert!(text_of(&b_plain).contains("READONLY"));
+        assert!(
+            !h_plain
+                .iter()
+                .any(|h| matches!(h.action, Action::SeekLyric(_)))
+        );
+
+        // 5. Word ("per-kata") mode — mid-cue spotlighting "echoes"
+        d.lyric_mode = LyricMode::Word;
+        d.sound.elapsed = 75.2;
+        let (b_word, h_word) = render_buf(122, 28, &d, &m);
+        assert_pure_monochrome(&b_word);
+        let word_txt = text_of(&b_word);
+        assert!(word_txt.contains("echoes"));
+        assert!(h_word.iter().any(|h| h.action == Action::SeekLyric(72000)));
+
+        // Narrow terminal fallback check
+        let (b_narrow, _) = render_buf(62, 20, &d, &m);
+        assert_pure_monochrome(&b_narrow);
     }
 }

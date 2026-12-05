@@ -1,6 +1,7 @@
 mod audio;
 mod deck;
 mod editor;
+mod lyric_view;
 mod lyrics;
 mod media;
 mod mpris;
@@ -214,6 +215,10 @@ fn handle_mouse(deck: &mut Deck, hits: &[Hit], disc_hit: DiscHit, mouse: MouseEv
                 Action::ToggleShuffle => deck.toggle_shuffle(),
                 Action::CycleRepeat => deck.cycle_repeat(),
                 Action::ToggleAutoplay => deck.toggle_autoplay(),
+                Action::SetLyricMode(mode) => deck.set_lyric_mode(mode),
+                Action::CycleLyricMode => deck.cycle_lyric_mode(),
+                Action::SetCodeLang(lang) => deck.set_code_lang(lang),
+                Action::CycleCodeLang => deck.cycle_code_lang(),
                 Action::Retry => deck.trigger_retry(),
             }
             true
@@ -232,7 +237,7 @@ fn handle_cli() -> Result<bool, io::Error> {
             println!(
                 "Reloc {} — Monochrome ASCII YouTube Music player\n\n\
                  Usage:\n  reloc            Open Reloc in your terminal\n  reloc --version  Show version\n  reloc --help     Show this help\n\n\
-                 Shortcuts: / Search, 1 Library, 2 Albums, 3 Playlists, 4 Queue, 5/Y Lyrics, Z Zen, V Art, S Shuffle, O Repeat, U Autoplay, H Like, [ / ] Sync offset, Q Quit.",
+                 Shortcuts: / Search, 1 Library, 2 Albums, 3 Playlists, 4 Queue, 5/Y Lyrics, T Lyric style, E Code lang, Z Zen, V Art, S Shuffle, O Repeat, U Autoplay, H Like, [ / ] Sync offset, Q Quit.",
                 env!("CARGO_PKG_VERSION")
             );
             Ok(true)
@@ -293,14 +298,7 @@ fn main() -> io::Result<()> {
             {
                 break;
             }
-            let tick_ms = if deck.is_animating_fast() {
-                32
-            } else if deck.motion {
-                50
-            } else {
-                300
-            };
-            next = Instant::now() + Duration::from_millis(tick_ms);
+            next = Instant::now() + Duration::from_millis(deck.tick_interval_ms());
             dirty = false;
         }
         let wait = next.saturating_duration_since(Instant::now());
