@@ -1,30 +1,128 @@
 <p align="center">
-  <img src="assets/icon.svg" width="72" height="72" alt="Reloc icon">
+  <img src="assets/icon.svg" width="68" height="68" alt="Reloc icon">
 </p>
 
-<h1 align="center">Reloc</h1>
+<h1 align="center">RELOC</h1>
 
 <p align="center">
-  A minimalist dark monochrome ASCII terminal player for YouTube Music.
+  <strong>A lightweight, darkroom monochrome 3D ASCII terminal player for YouTube Music.</strong><br>
+  Interactive vinyl &amp; cassette physics · HD half-block album art · 3 lyric modes (incl. live Coding typewriter) · Smart Radio Up Next
 </p>
+
+<p align="center">
+  <a href="https://github.com/zhilana/reloc/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/zhilana/reloc/ci.yml?branch=main&style=flat-square&label=CI&color=1f1f1f&labelColor=0e0e0e" alt="CI"></a>
+  <img src="https://img.shields.io/badge/Rust-2024-1f1f1f?style=flat-square&labelColor=0e0e0e" alt="Rust 2024">
+  <img src="https://img.shields.io/badge/binary-4.6%20MB-1f1f1f?style=flat-square&labelColor=0e0e0e" alt="Binary 4.6 MB">
+  <img src="https://img.shields.io/badge/platform-Linux%20%7C%20Windows-1f1f1f?style=flat-square&labelColor=0e0e0e" alt="Linux and Windows">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-1f1f1f?style=flat-square&labelColor=0e0e0e" alt="GPL-3.0 License"></a>
+</p>
+
+<p align="center">
+  <img src="assets/previews/hero-zen.png" alt="Reloc Zen mode with HD Mono album sleeve, peeking 3D vinyl, live liquid Gaussian synced lyrics, and FFT spectrum" width="100%">
+</p>
+
+---
+
+## Previews
+
+### Interactive Vinyl Grab, Spin-Scrub & Smart Radio Queue
+Grab the spinning vinyl peeking out of the album sleeve, drag it freely across the darkroom with a real cast shadow, and release to watch it **spring elastically back into the jacket**. Left-click seeks **`+10s`**, right-click seeks **`-10s`**, and circular dragging spins & scrubs the track in real time.
+
+Playing a single song from **Library** or **Search** no longer dumps 50 tracks into your queue — `Queue` stays clean and **Smart Radio Up Next** streams ranked YouTube Music recommendations right underneath.
+
+<p align="center">
+  <img src="assets/previews/queue-vinyl-drag.png" alt="Pulled-out floating 3D vinyl with drop shadow, scrub HUD, and clean 3-tier Queue with Smart Radio Up Next" width="100%">
+</p>
+
+### Three Lyric Visual Modes (`T`)
+Switch live between **Original**, **Coding** (*Rust / Python / JavaScript*), and **Word** (*word-by-word spotlight*) via keyboard (`T` / `E`) or by clicking the top chips directly inside **Lyrics** or **Zen** mode.
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <strong>Coding Mode — Rust (<code>.rs</code>)</strong><br>
+      <sub>Types each lyric cue live from column <code>0</code> with <code>█</code> cursor, gutter line numbers, monochrome syntax shading, and <code>INSERT</code> / <code>NORMAL</code> statusline.</sub><br><br>
+      <img src="assets/previews/lyrics-coding-rust.png" alt="Coding lyrics mode in Rust typing live from 0">
+    </td>
+    <td width="50%" align="center">
+      <strong>Word Mode — Kinetic Spotlight</strong><br>
+      <sub>Length- &amp; punctuation-weighted word timing inside real LRC cues, paired with a 3-row half-block pixel hero word and active-word pill.</sub><br><br>
+      <img src="assets/previews/lyrics-word.png" alt="Word-by-word lyrics mode with 3-row half-block ECHOES hero word">
+    </td>
+  </tr>
+</table>
+
+<details>
+<summary><strong>See Python (<code>.py</code>) &amp; JavaScript (<code>.js</code>) Coding Lyrics previews</strong></summary>
+<br>
+<p align="center">
+  <img src="assets/previews/lyrics-coding-py-js.png" alt="Coding lyrics mode in Python and JavaScript" width="92%">
+</p>
+</details>
+
+### 3D Art Modes (`V`)
+Cycle through **5 monochrome art renderers**: **HD Mono** (`▀` square half-blocks, default), **Braille HD** (serpentine Floyd-Steinberg 2×4 dithering), **ASCII HD** (edge-aware `/ \ | -` contours), **3D Cassette Deck** (dual spoked reels with live spool radii synced to track progress), and **3D Turntable** (sweeping tonearm & strobe platter).
+
+<details>
+<summary><strong>See 3D Cassette Deck &amp; 3D Turntable previews</strong></summary>
+<br>
+<p align="center">
+  <img src="assets/previews/art-modes.png" alt="3D Cassette Deck and 3D Turntable modes" width="92%">
+</p>
+</details>
+
+### Albums 3D Shelf & Sign-In Darkroom
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <strong>Albums 3D Shelf</strong><br><br>
+      <img src="assets/previews/albums-shelf.png" alt="Albums 3D cardboard sleeve shelf in HD Mono">
+    </td>
+    <td width="50%" align="center">
+      <strong>Sign-In Gate</strong><br><br>
+      <img src="assets/previews/sign-in.png" alt="Sign-in gate with extruded 3D RELOC ASCII wordmark and turntable">
+    </td>
+  </tr>
+</table>
+
+---
 
 ## Features
 
-- **3D Monochrome ASCII Artwork** — sculpted 3D wordmark, animated turntable with moving tonearm, real album covers rendered in 3D cardboard sleeves with a peeking spinning vinyl, and selectable **ASCII**, **Braille** (2×4 Bayer-dithered subpixels), or **Turntable** modes (`V`).
-- **Live Audio-Reactive FFT Spectrum** — 512-point pure-Rust FFT visualizer tapping system audio via `parec` on Linux, with smooth procedural fallback when unavailable.
-- **Fullscreen Zen Mode (`Z`)** — distraction-free darkroom view pairing oversized artwork with live synchronized lyrics.
-- **Synchronized Animated Lyrics** — per-character progressive highlight powered by [LRCLIB](https://lrclib.net/) with automatic fallback to YouTube Music's native lyrics (`MPLYt_*`), click-to-seek cues, and per-track live sync offset (`[` / `]` / `\`). Plain lyrics never use fake timing.
-- **YouTube Music Account & Library** — authenticated via Google OAuth device flow (no guest mode), with Library, Albums shelf, Playlists, Queue, Likes (`H`), Shuffle (`S`), Repeat (`O`), Radio Autoplay (`U`), and an always-visible search bar with history (`↑` / `↓`).
-- **Native Linux MPRIS2** — registers `org.mpris.MediaPlayer2.reloc` for hardware media keys, `playerctl`, Waybar/Polybar, KDE, and GNOME.
-- **Clean Lifecycle & Persistence** — remembers volume, playback modes, lyric offsets, search history, and queue in `~/.config/reloc/state.json` (cleared on `Ctrl-L` sign-out), and cleanly stops `mpv` on quit or terminal close.
+- **Pure Monochrome Darkroom Aesthetic** — strictly grayscale (`r == g == b`, enforced by tests) with subtle white stardust sparkles (`✦ · ˙ .`) painted only onto open empty background cells so text, lyrics, artwork, and borders stay razor clean.
+- **Interactive 3D Vinyl, Cassette & Turntable Physics** — cursor-tracking specular groove glint, hover slide-out, left-click **`+10s`** / right-click **`-10s`** with spin impulse, free 2D vinyl grab & drag with drop shadow + underdamped harmonic spring-back, and circular drag spin-scrubbing.
+- **High-Definition Cover Art (`V`)** — auto-crops 4:3 YouTube thumbnail letterbox bars, applies 2nd–98th percentile contrast stretch + S-curve + unsharp mask, and caches pre-rendered cells so steady frames blit in microseconds with zero allocations.
+- **3 Synchronized Lyric Modes (`T` / `E`)** — powered by 2-stage [LRCLIB](https://lrclib.net/) scoring with automatic YouTube Music native (`MPLYt_*`) fallback, click-to-seek cues, and per-track sync offsets (`[` / `]` / `\`). Plain lyrics always display honestly without fake timing:
+  - **Original** — liquid Gaussian luminance wave, soft grayscale ambient halo, cue progress hairline, outgoing fade dissolve, and breathing interlude countdown orbs.
+  - **Coding** — Neovim-style live typewriter from `0` in **Rust**, **Python**, or **JavaScript** (varied idiomatic statements, clickable dimmed future lines, `READONLY` honest view for plain lyrics).
+  - **Word** — weighted per-word focus with 3-row Unicode half-block hero typography (`▀ ▄ █`) and clean Unicode pill fallback.
+- **Smart Radio Up Next & Clean 3-Tier Queue** — fetches YouTube Music `RDAMVM` / `RD` recommendations with clone deduplication, noise filtering (`karaoke`, `1 hour`, `slowed`, `sped up`, etc. unless the seed matches), fresh discovery bias beyond saved Library tracks, real-time quick-skip & like artist feedback, and artist diversity spreading. Separates `History`, `Now Playing`, `Your Queue`, `Next from Album/Playlist`, and `Up Next · Radio`.
+- **Live Audio-Reactive FFT Spectrum** — 512-point pure-Rust radix-2 FFT with precomputed Hann window tapping `@DEFAULT_MONITOR@` via `parec` on Linux, automatically sleeping on static/album/help screens with procedural fallback when unavailable.
+- **Clean Typography & HTML Entity Decoding** — decodes single- and double-encoded entities (`&#39;`, `&amp;`, `&quot;`, etc.), normalizes smart quotes/dashes, and strips control/bidi characters across titles, artists, albums, playlists, lyrics, and cached state.
+- **YouTube Music OAuth & Native MPRIS2** — Google OAuth device flow (no guest mode), Library, Albums, Playlists, Likes (`H`), Shuffle (`S`), Repeat (`O`), Radio Autoplay (`U`), search history (`↑` / `↓`), and Linux `org.mpris.MediaPlayer2.reloc` D-Bus support (`playerctl`, Waybar/Polybar, KDE, GNOME).
+- **Orphan-Proof Lifecycle** — `PR_SET_PDEATHSIG(SIGKILL)`, `SIGHUP`/`SIGTERM`/`SIGINT` handlers, and `POLLHUP` detection guarantee `mpv` and `parec` terminate cleanly when closing your terminal window.
+
+## Lightweight Footprint
+
+Tuned for low CPU, low RAM, and minimal terminal ANSI bandwidth (`opt-level = "s"`, LTO, stripped, adaptive refresh loop `33ms` dragging → `66–95ms` playing → `350–1000ms` idle/paused, pre-rendered cover cache, single shared HTTP client, capped `mpv` audio demuxer buffer):
+
+| Metric | Value |
+|---|---|
+| Release binary size | **4.6 MB** (LTO + stripped) |
+| Idle memory (`VmRSS`) | **~6.6 MB** |
+| Startup threads | **3** (lazy MPRIS2 + lazy media workers) |
+| `mpv` demuxer cache cap | **4 MiB** (~4 min audio buffer) |
+| Low-power mode (`M`) | Pauses motion animations (`250–1000ms` tick) |
+
+---
 
 ## Requirements
 
-- [Rust stable](https://rustup.rs/)
+- [Rust stable](https://rustup.rs/) (1.85+ / edition 2024)
 - [`mpv`](https://mpv.io/) (0.35+ with Lua)
 - [`yt-dlp`](https://github.com/yt-dlp/yt-dlp)
 - [`deno`](https://deno.com/) (for YouTube JS challenges)
-- Optional (Linux): `parec` (PipeWire/PulseAudio) for the live audio-reactive FFT visualizer
+- Optional (Linux): `parec` (PipeWire / PulseAudio) for live audio-reactive FFT spectrum
 
 On Arch / CachyOS:
 
@@ -51,16 +149,16 @@ cd reloc
 .\install.ps1
 ```
 
-The installer builds the release binary, links `reloc` to `~/.local/bin/reloc` (or `%LOCALAPPDATA%\Reloc\bin`), and adds a **Reloc** entry to your application menu. Then launch it from any terminal:
+The installer builds the release binary, links `reloc` to `~/.local/bin/reloc` (or `%LOCALAPPDATA%\Reloc\bin`), and adds a **Reloc** entry to your application menu. Launch from any terminal:
 
 ```bash
 reloc
 ```
 
-To run without installing:
+Or run directly without installing:
 
 ```bash
-cargo run --locked
+cargo run --locked --release
 ```
 
 ## First Sign-In
@@ -78,14 +176,16 @@ Alternatively, set `RELOC_CLIENT_ID` and `RELOC_CLIENT_SECRET` in your environme
 |---|---|
 | `/` (`Tab`, `↑`/`↓`) | Focus search bar (`Tab` switches Songs / Albums, `↑`/`↓` recalls history) |
 | `1`/`L`, `2`/`B`, `3`/`G`, `4`/`K`, `5`/`Y` | Library, Albums, Playlists, Queue, Lyrics |
-| `Z`, `V` | Fullscreen Zen mode, cycle art mode (ASCII / Braille / Turntable) |
+| `Z`, `V` | Fullscreen Zen mode, cycle art mode (**HD Mono / Braille HD / ASCII HD / 3D Cassette / 3D Turntable**) |
+| `T`, `E` | Cycle lyric style (**Original / Coding / Word**), cycle code language (**Rust / Python / JS**) |
 | `Space`, `N` / `P`, `←` / `→` | Play / pause, next / previous track, seek 5s (or browse albums) |
-| `S`, `O`, `U` | Shuffle, Repeat (Off / Queue / Track), Radio autoplay |
-| `H`, `A` / `D` | Like / unlike track, add / remove from queue |
+| `S`, `O`, `U` | Shuffle, Repeat (Off / Queue / Track), Smart Radio autoplay |
+| `H`, `A` / `D` / `C` | Like / unlike track, add to queue / remove (or dismiss radio) / clear upcoming queue |
 | `[` / `]`, `\`, `Home` | Adjust lyric sync offset ±0.25s, reset offset, snap to live line |
-| `+` / `-`, `R`, `M` | Volume, reload media, toggle motion |
+| `+` / `-`, `R`, `M` | Volume, reload media (or refresh radio in Queue), toggle motion |
 | `Ctrl-L`, `?`, `Esc`, `Q` | Sign out, shortcuts overlay, back / exit Zen, quit |
-| Mouse | Click tabs, search, covers, tracks, heart / shuffle / repeat / autoplay, seekbar, or lyric lines to seek |
+| **Mouse — Vinyl / Cassette / Platter** | Hover for glint, **left-click `+10s`**, **right-click `-10s`**, **drag to pull vinyl out** (elastic spring-back on release) or **drag circularly to spin-scrub** |
+| **Mouse — UI** | Click tabs, search, covers, tracks, lyric mode/language chips, transport controls, seekbar, or any synced lyric line to seek |
 
 ## Attribution & License
 
