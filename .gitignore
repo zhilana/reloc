@@ -1,0 +1,11 @@
+/target/
+client.json
+client_secret*.json
+oauth.json
+state.json
+.env
+.env.*
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
