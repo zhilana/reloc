@@ -341,16 +341,7 @@ fn meta(s: &str) -> Option<String> {
     if s.len() > MAX_FIELD {
         return None;
     }
-    let decoded = if s.contains('&') {
-        normalized(
-            &s.replace("&quot;", "\"")
-                .replace("&#39;", "'")
-                .replace("&apos;", "'")
-                .replace("&amp;", "&"),
-        )
-    } else {
-        normalized(s)
-    };
+    let decoded = normalized(&crate::music::decode_entities(s));
     (!decoded.is_empty()).then_some(decoded)
 }
 
@@ -863,14 +854,28 @@ fn clean_line(line: &str) -> Result<String, String> {
     if line.len() > MAX_LINE {
         return Err(LARGE.into());
     }
-    Ok(line
+    let expanded = if line.contains('&') {
+        crate::music::decode_entities(line)
+    } else {
+        line.to_owned()
+    };
+    Ok(expanded
         .trim()
         .chars()
         .filter_map(|c| {
-            if c == '\t' {
+            if c == '\t' || matches!(c, '\u{00a0}' | '\u{2007}' | '\u{202f}') {
                 Some(' ')
+            } else if unsafe_char(c) {
+                None
             } else {
-                (!unsafe_char(c)).then_some(c)
+                match c {
+                    '\u{2018}' | '\u{2019}' | '\u{201a}' | '\u{201b}' | '\u{02bc}' | '\u{2032}'
+                    | '\u{ff07}' => Some('\''),
+                    '\u{201c}' | '\u{201d}' | '\u{201e}' | '\u{201f}' | '\u{2033}' | '\u{ff02}' => {
+                        Some('"')
+                    }
+                    _ => Some(c),
+                }
             }
         })
         .collect())

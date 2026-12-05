@@ -17,6 +17,7 @@ use tempfile::NamedTempFile;
 
 mod albums;
 mod extra;
+pub use extra::{RadioContext, core_song_key, primary_artist_key, rank_radio};
 
 const SCOPE: &str = "https://www.googleapis.com/auth/youtube";
 const SONGS_FILTER: &str = "EgWKAQIIAWoMEA4QChADEAQQCRAF";
@@ -949,10 +950,94 @@ fn dpapi(input: &[u8], encrypt: bool) -> Result<Vec<u8>> {
 fn id_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
 }
+/// Decode HTML entities (named, decimal `&#39;`, hex `&#x27;`), normalize
+/// typographic quotes/apostrophes that render awkwardly in some monospace fonts,
+/// and strip control/bidi characters to prevent terminal escape injection.
+pub fn decode_entities(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'&' {
+            if let Some(rel) = input[i + 1..].find(';') {
+                if rel > 0 && rel <= 10 {
+                    let entity = &input[i + 1..i + 1 + rel];
+                    let decoded = match entity {
+                        "amp" => Some("&"),
+                        "lt" => Some("<"),
+                        "gt" => Some(">"),
+                        "quot" => Some("\""),
+                        "apos" | "lsquo" | "rsquo" | "sbquo" => Some("'"),
+                        "ldquo" | "rdquo" | "bdquo" => Some("\""),
+                        "nbsp" => Some(" "),
+                        "ndash" | "mdash" | "minus" => Some("-"),
+                        "hellip" => Some("..."),
+                        _ => None,
+                    };
+                    if let Some(rep) = decoded {
+                        out.push_str(rep);
+                        i += rel + 2;
+                        continue;
+                    }
+                    if let Some(num) = entity.strip_prefix('#') {
+                        let code = if let Some(hex) =
+                            num.strip_prefix('x').or_else(|| num.strip_prefix('X'))
+                        {
+                            u32::from_str_radix(hex, 16).ok()
+                        } else {
+                            num.parse::<u32>().ok()
+                        };
+                        if let Some(ch) = code.and_then(char::from_u32) {
+                            out.push(ch);
+                            i += rel + 2;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    let mut clean = String::with_capacity(out.len());
+    for c in out.trim().chars() {
+        if c.is_control()
+            || matches!(
+                c,
+                '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}'
+            )
+        {
+            continue;
+        }
+        match c {
+            '\u{2018}' | '\u{2019}' | '\u{201a}' | '\u{201b}' | '\u{02bc}' | '\u{2032}'
+            | '\u{ff07}' => clean.push('\''),
+            '\u{201c}' | '\u{201d}' | '\u{201e}' | '\u{201f}' | '\u{2033}' | '\u{ff02}' => {
+                clean.push('"')
+            }
+            '\u{00a0}' | '\u{2007}' | '\u{202f}' => clean.push(' '),
+            '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{2013}' | '\u{2014}' | '\u{2212}' => {
+                clean.push('-')
+            }
+            _ => clean.push(c),
+        }
+    }
+    clean
+}
+
 fn display(text: &str) -> String {
-    text.trim().chars().filter(|&c| {
-        !c.is_control() && !matches!(c, '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-    }).collect()
+    if text.contains('&') {
+        // Handle occasional double-encoded entities from YouTube Data API (`&amp;#39;`).
+        let once = decode_entities(text);
+        if once.contains("&#") || once.contains("&apos;") || once.contains("&quot;") {
+            decode_entities(&once)
+        } else {
+            once
+        }
+    } else {
+        decode_entities(text)
+    }
 }
 
 fn best_cover<'a>(thumbs: impl Iterator<Item = &'a Value>) -> Option<String> {
@@ -1597,6 +1682,21 @@ mod tests {
             assert!(msg.contains(status) && msg.contains(action));
         }
         server.join().unwrap();
+    }
+
+    #[test]
+    fn decodes_html_entities_quotes_and_strips_escape_injections() {
+        assert_eq!(
+            display("I&#39;m Yours &amp; Don&#x27;t Stop"),
+            "I'm Yours & Don't Stop"
+        );
+        assert_eq!(
+            display("Guns N&apos; Roses &amp;#39;87"),
+            "Guns N' Roses '87"
+        );
+        assert_eq!(display("&quot;Heroes&quot; &#8217;77"), "\"Heroes\" '77");
+        assert_eq!(display("It’s “Mono” – Live"), "It's \"Mono\" - Live");
+        assert_eq!(display("Safe&#x1b;[31mText&#x202e;!"), "Safe[31mText!");
     }
 
     #[test]

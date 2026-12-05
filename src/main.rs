@@ -21,6 +21,7 @@ use deck::Deck;
 use media::Media;
 use mpris::Mpris;
 use screen::{Action, Hit};
+use sleeve::DiscHit;
 use std::{
     env,
     io::{self, IsTerminal},
@@ -162,8 +163,14 @@ mod signal {
     }
 }
 
-fn handle_mouse(deck: &mut Deck, hits: &[Hit], mouse: MouseEvent) -> bool {
+fn handle_mouse(deck: &mut Deck, hits: &[Hit], disc_hit: DiscHit, mouse: MouseEvent) -> bool {
     match mouse.kind {
+        MouseEventKind::Moved => deck.disc_hover(mouse.column, mouse.row, disc_hit),
+        MouseEventKind::Drag(MouseButton::Left) => deck.disc_drag(mouse.column, mouse.row),
+        MouseEventKind::Up(MouseButton::Left) => deck.disc_up(),
+        MouseEventKind::Down(MouseButton::Right) => {
+            deck.disc_down(mouse.column, mouse.row, true, disc_hit)
+        }
         MouseEventKind::ScrollUp => {
             deck.scroll(if deck.lyrics_open || deck.zen { -3 } else { -1 });
             true
@@ -173,6 +180,9 @@ fn handle_mouse(deck: &mut Deck, hits: &[Hit], mouse: MouseEvent) -> bool {
             true
         }
         MouseEventKind::Down(MouseButton::Left) => {
+            if deck.disc_down(mouse.column, mouse.row, false, disc_hit) {
+                return true;
+            }
             let pos = (mouse.column, mouse.row).into();
             let Some(hit) = hits.iter().rev().find(|h| h.area.contains(pos)) else {
                 return false;
@@ -253,6 +263,7 @@ fn main() -> io::Result<()> {
     let mut media = Media::new();
     let mut mpris = Mpris::new();
     let mut hits = Vec::new();
+    let mut disc_hit = DiscHit::default();
     let mut next = Instant::now();
     let mut dirty = true;
 
@@ -277,12 +288,19 @@ fn main() -> io::Result<()> {
             let width = terminal.size().map(|s| s.width).unwrap_or(80);
             media.sync(&deck, width);
             if terminal
-                .draw(|f| screen::draw(f, &deck, &media, &mut hits))
+                .draw(|f| screen::draw(f, &deck, &media, &mut hits, &mut disc_hit))
                 .is_err()
             {
                 break;
             }
-            next = Instant::now() + Duration::from_millis(if deck.motion { 65 } else { 300 });
+            let tick_ms = if deck.is_animating_fast() {
+                32
+            } else if deck.motion {
+                50
+            } else {
+                300
+            };
+            next = Instant::now() + Duration::from_millis(tick_ms);
             dirty = false;
         }
         let wait = next.saturating_duration_since(Instant::now());
@@ -303,7 +321,7 @@ fn main() -> io::Result<()> {
                                 dirty = true;
                             }
                             Ok(Event::Mouse(mouse)) => {
-                                if handle_mouse(&mut deck, &hits, mouse) {
+                                if handle_mouse(&mut deck, &hits, disc_hit, mouse) {
                                     dirty = true;
                                 }
                             }

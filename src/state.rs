@@ -62,32 +62,40 @@ impl Repeat {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ArtMode {
     #[default]
-    Ascii,
+    Hd,
     Braille,
+    Ascii,
+    Cassette,
     Turntable,
 }
 
 impl ArtMode {
     pub fn next(self) -> Self {
         match self {
-            Self::Ascii => Self::Braille,
-            Self::Braille => Self::Turntable,
-            Self::Turntable => Self::Ascii,
+            Self::Hd => Self::Braille,
+            Self::Braille => Self::Ascii,
+            Self::Ascii => Self::Cassette,
+            Self::Cassette => Self::Turntable,
+            Self::Turntable => Self::Hd,
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Ascii => "Art: ASCII",
-            Self::Braille => "Art: Braille",
-            Self::Turntable => "Art: Turntable",
+            Self::Hd => "Art: HD Mono",
+            Self::Braille => "Art: Braille HD",
+            Self::Ascii => "Art: ASCII HD",
+            Self::Cassette => "Art: 3D Cassette",
+            Self::Turntable => "Art: 3D Turntable",
         }
     }
 
     fn as_str(self) -> &'static str {
         match self {
-            Self::Ascii => "ascii",
+            Self::Hd => "hd",
             Self::Braille => "braille",
+            Self::Ascii => "ascii",
+            Self::Cassette => "cassette",
             Self::Turntable => "turntable",
         }
     }
@@ -95,8 +103,10 @@ impl ArtMode {
     fn from_str(s: &str) -> Self {
         match s {
             "braille" => Self::Braille,
+            "ascii" => Self::Ascii,
+            "cassette" => Self::Cassette,
             "turntable" => Self::Turntable,
-            _ => Self::Ascii,
+            _ => Self::Hd,
         }
     }
 }
@@ -123,7 +133,7 @@ impl Default for SavedState {
             shuffle: false,
             repeat: Repeat::Off,
             autoplay: true,
-            art_mode: ArtMode::Ascii,
+            art_mode: ArtMode::Hd,
             search_history: Vec::new(),
             lyric_offsets: HashMap::new(),
             queue: Vec::new(),
@@ -215,11 +225,19 @@ fn load_from(path: &Path) -> SavedState {
     if let Some(r) = v["repeat"].as_str() {
         s.repeat = Repeat::from_str(r);
     }
+    let schema = v["schema"].as_u64().unwrap_or(1);
     if let Some(ap) = v["autoplay"].as_bool() {
-        s.autoplay = ap;
+        // Re-enable smart Radio Up Next once when migrating from pre-v3 schema.
+        s.autoplay = if schema < 3 { true } else { ap };
     }
     if let Some(am) = v["art_mode"].as_str() {
-        s.art_mode = ArtMode::from_str(am);
+        let parsed = ArtMode::from_str(am);
+        // Upgrade older v1 default ("ascii") once to the sharper HD Mono default.
+        s.art_mode = if schema < 2 && parsed == ArtMode::Ascii {
+            ArtMode::Hd
+        } else {
+            parsed
+        };
     }
     if let Some(arr) = v["search_history"].as_array() {
         for item in arr.iter().take(MAX_HISTORY) {
@@ -245,14 +263,15 @@ fn load_from(path: &Path) -> SavedState {
             let Some(title) = item["title"].as_str().filter(|t| !t.is_empty()) else {
                 continue;
             };
-            let artist = item["artist"].as_str().unwrap_or_default();
-            let album = item["album"].as_str().map(str::to_owned);
+            let title = crate::music::decode_entities(title);
+            let artist = crate::music::decode_entities(item["artist"].as_str().unwrap_or_default());
+            let album = item["album"].as_str().map(crate::music::decode_entities);
             let cover = item["cover"].as_str().map(str::to_owned);
             let duration_secs = item["duration_secs"].as_u64().map(|n| n as u32);
             s.queue.push(Track {
                 video_id: video_id.to_owned(),
-                title: title.to_owned(),
-                artist: artist.to_owned(),
+                title,
+                artist,
                 album,
                 cover,
                 duration_secs,
@@ -262,7 +281,15 @@ fn load_from(path: &Path) -> SavedState {
     if let Some(cur) = v["queue_current"].as_u64() {
         let idx = cur as usize;
         if idx < s.queue.len() {
-            s.queue_current = Some(idx);
+            if schema < 3 && s.queue.len() > 1 {
+                // Drop legacy auto-dumped library/search queues once; keep last playing track.
+                let active = s.queue.swap_remove(idx);
+                s.queue.clear();
+                s.queue.push(active);
+                s.queue_current = Some(0);
+            } else {
+                s.queue_current = Some(idx);
+            }
         }
     }
     s
@@ -289,6 +316,7 @@ fn save_to(path: &Path, state: &SavedState) -> std::io::Result<()> {
         })
         .collect();
     let payload = json!({
+        "schema": 3,
         "volume": state.volume.clamp(0, 100),
         "motion": state.motion,
         "shuffle": state.shuffle,

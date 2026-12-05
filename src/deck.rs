@@ -2,13 +2,18 @@ use crate::{
     audio::{Audio, Snapshot, State},
     editor::Editor,
     mpris::MprisCmd,
-    music::{Album, Music, MusicError, Playlist, Track},
+    music::{
+        Album, Music, MusicError, Playlist, RadioContext, Track, core_song_key, primary_artist_key,
+        rank_radio,
+    },
+    sleeve::{DiscHit, VinylPose},
     spectrum::{BANDS, Spectrum},
     state::{self, ArtMode, Repeat, SavedState},
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
+    f32::consts::{PI, TAU},
     path::Path,
     sync::{
         Arc,
@@ -16,7 +21,7 @@ use std::{
         mpsc::{self, Receiver, Sender},
     },
     thread,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 enum Source {
@@ -38,7 +43,7 @@ enum Request {
     Import(String),
     Logout,
     Browse(u64, Source),
-    UpNext(u64, String),
+    UpNext(u64, u64, String),
     LikeState(u64, String),
     SetLike(u64, String, bool),
 }
@@ -50,12 +55,15 @@ enum Reply {
     Imported(Result<(), MusicError>),
     LoggedOut(Result<(), MusicError>),
     Rows(u64, Result<Items, MusicError>),
-    UpNext(u64, Result<Vec<Track>, MusicError>),
+    UpNext(u64, u64, String, Result<Vec<Track>, MusicError>),
     LikeState(u64, String, Result<bool, MusicError>),
     Liked(u64, String, bool, Result<(), MusicError>),
 }
 
-fn worker(latest: Arc<AtomicU64>) -> (Sender<Request>, Receiver<Reply>) {
+fn worker(
+    latest: Arc<AtomicU64>,
+    latest_radio: Arc<AtomicU64>,
+) -> (Sender<Request>, Receiver<Reply>) {
     let (tx, work) = mpsc::channel();
     let (updates, rx) = mpsc::channel();
     thread::spawn(move || {
@@ -87,7 +95,13 @@ fn worker(latest: Arc<AtomicU64>) -> (Sender<Request>, Receiver<Reply>) {
                         },
                     )
                 }
-                Request::UpNext(epoch, vid) => Reply::UpNext(epoch, music.up_next(&vid)),
+                Request::UpNext(id, epoch, vid) => {
+                    if id != latest_radio.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    let res = music.up_next(&vid);
+                    Reply::UpNext(id, epoch, vid, res)
+                }
                 Request::LikeState(epoch, vid) => {
                     let res = music.like_state(&vid);
                     Reply::LikeState(epoch, vid, res)
@@ -126,35 +140,77 @@ pub enum Scope {
     Albums,
 }
 
-/// Adapted from BitChord DesktopQueue: the playing row has an identity by position,
-/// not video ID. Manual additions precede the rest of the source without reversing order.
+/// Three-tier playback queue:
+/// - `tracks[0..current]`: played history (supports Previous `P`)
+/// - `tracks[current]`: currently playing track (identity by position, not video ID)
+/// - `tracks[current+1..user_end]`: tracks explicitly added by the user (`A`)
+/// - `tracks[user_end..]`: remaining context tracks (ONLY for Album / Playlist playback)
+/// - `radio`: algorithm-ranked YouTube Music Up Next recommendations (kept separate from manual queue)
 #[derive(Default)]
 pub struct Queue {
     pub tracks: Vec<Track>,
     pub current: Option<usize>,
-    user_end: usize,
+    pub user_end: usize,
+    pub context_label: Option<String>,
+    pub radio: Vec<Track>,
+    pub radio_seed_title: Option<String>,
 }
 impl Queue {
     fn start(&mut self, tracks: &[Track], at: usize) {
         self.tracks = tracks.to_vec();
         self.current = Some(at);
         self.user_end = at + 1;
+        self.context_label = None;
+        self.radio.clear();
+        self.radio_seed_title = None;
+    }
+    fn start_single(&mut self, track: Track) {
+        self.tracks = vec![track];
+        self.current = Some(0);
+        self.user_end = 1;
+        self.context_label = None;
+        self.radio.clear();
+        self.radio_seed_title = None;
+    }
+    fn start_context(&mut self, tracks: &[Track], at: usize, label: Option<String>) {
+        self.start(tracks, at);
+        self.context_label = label;
     }
     fn add(&mut self, track: Track) {
         let at = self.user_end.max(self.current.map_or(0, |i| i + 1));
         self.tracks.insert(at, track);
         self.user_end = at + 1;
     }
-    fn append_radio(&mut self, incoming: Vec<Track>) -> Option<usize> {
-        let mut existing: HashSet<String> =
-            self.tracks.iter().map(|t| t.video_id.clone()).collect();
-        let first_new = self.tracks.len();
-        for t in incoming {
-            if existing.insert(t.video_id.clone()) {
-                self.tracks.push(t);
-            }
+    /// Number of upcoming user-queued or album/playlist tracks after the current track
+    /// (excludes played history and unasked radio recommendations).
+    pub fn upcoming_count(&self) -> usize {
+        match self.current {
+            Some(c) => self.tracks.len().saturating_sub(c + 1),
+            None => self.tracks.len(),
         }
-        (self.tracks.len() > first_new).then_some(first_new)
+    }
+    /// Clear upcoming manual and context tracks while keeping the active track and history.
+    fn clear_upcoming(&mut self) -> usize {
+        let keep = self.current.map_or(0, |c| c + 1);
+        let removed = self.tracks.len().saturating_sub(keep);
+        self.tracks.truncate(keep);
+        self.user_end = keep;
+        self.context_label = None;
+        removed
+    }
+    fn push_radio_pick(&mut self, track: Track) -> usize {
+        let at = self.current.map_or(self.tracks.len(), |c| {
+            self.user_end.max(c + 1).min(self.tracks.len())
+        });
+        if at == self.tracks.len() {
+            self.tracks.push(track);
+            self.user_end = self.tracks.len();
+            self.tracks.len() - 1
+        } else {
+            self.tracks.insert(at, track);
+            self.user_end = self.user_end.max(at + 1);
+            at
+        }
     }
     fn remove(&mut self, at: usize) -> bool {
         if at >= self.tracks.len() || self.current == Some(at) {
@@ -171,6 +227,165 @@ impl Queue {
         }
         true
     }
+    fn persist_slice(&self) -> (Vec<Track>, Option<usize>) {
+        match self.current {
+            Some(c) if c < self.tracks.len() => {
+                let end = self.user_end.max(c + 1).min(self.tracks.len());
+                (self.tracks[c..end].to_vec(), Some(0))
+            }
+            _ => {
+                let end = self.user_end.min(self.tracks.len());
+                (self.tracks[..end].to_vec(), None)
+            }
+        }
+    }
+}
+
+struct GrabState {
+    start_x: f32,
+    start_y: f32,
+    last_x: f32,
+    last_y: f32,
+    base_pull_x: f32,
+    base_pull_y: f32,
+    last_angle: f32,
+    anchor_cx: f32,
+    anchor_cy: f32,
+    pullable: bool,
+    moved_max: f32,
+    accum_rad: f32,
+    scrubbing: bool,
+    base_elapsed: f64,
+    sent_delta_secs: i64,
+    last_seek_sent: Instant,
+}
+
+struct VinylPhysics {
+    angle: f32,
+    spin_vel: f32,
+    pull_x: f32,
+    pull_y: f32,
+    pull_vx: f32,
+    pull_vy: f32,
+    hover: f32,
+    hovering: bool,
+    light_angle: Option<f32>,
+    grab: Option<GrabState>,
+    hud: Option<(String, Instant)>,
+    last_tick: Instant,
+}
+
+impl VinylPhysics {
+    fn new() -> Self {
+        Self {
+            angle: 0.78,
+            spin_vel: 0.0,
+            pull_x: 0.0,
+            pull_y: 0.0,
+            pull_vx: 0.0,
+            pull_vy: 0.0,
+            hover: 0.0,
+            hovering: false,
+            light_angle: None,
+            grab: None,
+            hud: None,
+            last_tick: Instant::now(),
+        }
+    }
+
+    fn reset(&mut self) {
+        self.grab = None;
+        self.hovering = false;
+        self.hover = 0.0;
+        self.light_angle = None;
+        self.spin_vel = 0.0;
+        self.pull_x = 0.0;
+        self.pull_y = 0.0;
+        self.pull_vx = 0.0;
+        self.pull_vy = 0.0;
+        self.hud = None;
+    }
+
+    fn step(&mut self, dt: f32, playing: bool, motion: bool, now: Instant) {
+        let dt = dt.clamp(0.004, 0.08);
+        if let Some((_, expires)) = &self.hud {
+            if now >= *expires {
+                self.hud = None;
+            }
+        }
+        let target_hover = if self.hovering || self.grab.is_some() {
+            1.0
+        } else {
+            0.0
+        };
+        let lerp = (dt * 12.0).min(1.0);
+        self.hover += (target_hover - self.hover) * lerp;
+        if (self.hover - target_hover).abs() < 0.005 {
+            self.hover = target_hover;
+        }
+
+        if self.grab.is_none() {
+            if playing && motion {
+                self.angle += dt * 1.15;
+            }
+            if self.spin_vel.abs() > 0.02 {
+                self.angle += self.spin_vel * dt;
+                self.spin_vel *= (-dt * 5.2).exp();
+            } else {
+                self.spin_vel = 0.0;
+            }
+            // Underdamped elastic harmonic spring pulling vinyl smoothly back into sleeve.
+            if self.pull_x.hypot(self.pull_y) > 0.001 || self.pull_vx.hypot(self.pull_vy) > 0.001 {
+                const K: f32 = 115.0;
+                const DAMP: f32 = 13.0;
+                let h = dt * 0.5;
+                for _ in 0..2 {
+                    let ax = -K * self.pull_x - DAMP * self.pull_vx;
+                    let ay = -K * self.pull_y - DAMP * self.pull_vy;
+                    self.pull_vx += ax * h;
+                    self.pull_vy += ay * h;
+                    self.pull_x += self.pull_vx * h;
+                    self.pull_y += self.pull_vy * h;
+                }
+                if self.pull_x.hypot(self.pull_y) < 0.06 && self.pull_vx.hypot(self.pull_vy) < 0.18
+                {
+                    self.pull_x = 0.0;
+                    self.pull_y = 0.0;
+                    self.pull_vx = 0.0;
+                    self.pull_vy = 0.0;
+                }
+            }
+        }
+        self.angle = self.angle.rem_euclid(TAU);
+    }
+
+    fn is_animating_fast(&self) -> bool {
+        self.grab.is_some()
+            || self.pull_x.hypot(self.pull_y) > 0.05
+            || self.pull_vx.hypot(self.pull_vy) > 0.1
+            || self.spin_vel.abs() > 0.05
+            || (self.hover > 0.01 && self.hover < 0.99)
+    }
+}
+
+fn wrap_angle(mut d: f32) -> f32 {
+    while d > PI {
+        d -= TAU;
+    }
+    while d <= -PI {
+        d += TAU;
+    }
+    d
+}
+
+fn fmt_mmss(secs: f64) -> String {
+    let s = secs.max(0.0).round() as u64;
+    format!("{}:{:02}", s / 60, s % 60)
+}
+
+fn format_scrub(base: f64, target: f64) -> String {
+    let delta = (target - base).round() as i64;
+    format!("{} → {} ({:+}s)", fmt_mmss(base), fmt_mmss(target), delta)
 }
 
 pub struct Deck {
@@ -210,7 +425,20 @@ pub struct Deck {
     pub autoplay: bool,
     shuffle_seen: HashSet<usize>,
     shuffle_rng: u64,
+    radio_generation: Arc<AtomicU64>,
+    pub radio_loading: bool,
     radio_pending: Option<String>,
+    radio_seed: Option<Track>,
+    pending_radio_advance: bool,
+    current_from_radio: bool,
+    played_order: VecDeque<(String, String)>,
+    played_ids: HashSet<String>,
+    played_keys: HashSet<String>,
+    dismissed_ids: HashSet<String>,
+    dismissed_keys: HashSet<String>,
+    saved_library_ids: HashSet<String>,
+    skipped_artists: HashMap<String, u8>,
+    affinity_artists: HashMap<String, u8>,
     pub liked: HashMap<String, bool>,
     like_probed: HashSet<String>,
     saved: SavedState,
@@ -224,16 +452,38 @@ pub struct Deck {
     pub help: bool,
     pub motion: bool,
     pub frame: usize,
+    vinyl: VinylPhysics,
 }
 
 impl Deck {
     pub fn new() -> Self {
         let generation = Arc::new(AtomicU64::new(0));
-        let (work, replies) = worker(generation.clone());
+        let radio_generation = Arc::new(AtomicU64::new(0));
+        let (work, replies) = worker(generation.clone(), radio_generation.clone());
         let saved = state::load();
-        let mut deck = Self::with_channels_and_state(work, replies, generation, saved, true);
+        let mut deck =
+            Self::with_channels_and_state(work, replies, generation, radio_generation, saved, true);
         deck.request(Request::Restore);
         deck
+    }
+
+    #[cfg(test)]
+    pub fn new_for_test() -> Self {
+        let (work, _work_rx) = mpsc::channel();
+        let (_reply_tx, replies) = mpsc::channel();
+        Self::with_channels_and_state(
+            work,
+            replies,
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(0)),
+            SavedState::default(),
+            false,
+        )
+    }
+
+    #[cfg(test)]
+    pub fn reset_vinyl_for_test(&mut self) {
+        self.vinyl.reset();
     }
 
     #[cfg(test)]
@@ -242,13 +492,21 @@ impl Deck {
         replies: Receiver<Reply>,
         generation: Arc<AtomicU64>,
     ) -> Self {
-        Self::with_channels_and_state(work, replies, generation, SavedState::default(), false)
+        Self::with_channels_and_state(
+            work,
+            replies,
+            generation,
+            Arc::new(AtomicU64::new(0)),
+            SavedState::default(),
+            false,
+        )
     }
 
     fn with_channels_and_state(
         work: Sender<Request>,
         replies: Receiver<Reply>,
         generation: Arc<AtomicU64>,
+        radio_generation: Arc<AtomicU64>,
         saved: SavedState,
         persist: bool,
     ) -> Self {
@@ -297,7 +555,20 @@ impl Deck {
             autoplay: saved.autoplay,
             shuffle_seen: HashSet::new(),
             shuffle_rng: seed,
+            radio_generation,
+            radio_loading: false,
             radio_pending: None,
+            radio_seed: None,
+            pending_radio_advance: false,
+            current_from_radio: false,
+            played_order: VecDeque::new(),
+            played_ids: HashSet::new(),
+            played_keys: HashSet::new(),
+            dismissed_ids: HashSet::new(),
+            dismissed_keys: HashSet::new(),
+            saved_library_ids: HashSet::new(),
+            skipped_artists: HashMap::new(),
+            affinity_artists: HashMap::new(),
             liked: HashMap::new(),
             like_probed: HashSet::new(),
             motion: saved.motion,
@@ -311,6 +582,7 @@ impl Deck {
             status: "Checking saved session...".into(),
             help: false,
             frame: 0,
+            vinyl: VinylPhysics::new(),
         }
     }
 
@@ -325,8 +597,9 @@ impl Deck {
         self.saved.autoplay = self.autoplay;
         self.saved.art_mode = self.art_mode;
         if self.live {
-            self.saved.queue = self.queue.tracks.clone();
-            self.saved.queue_current = self.queue.current;
+            let (q, cur) = self.queue.persist_slice();
+            self.saved.queue = q;
+            self.saved.queue_current = cur;
         }
         state::save(&self.saved);
     }
@@ -352,6 +625,12 @@ impl Deck {
     }
     fn ticket(&self) -> u64 {
         self.generation.load(Ordering::Relaxed)
+    }
+    fn next_radio_ticket(&self) -> u64 {
+        self.radio_generation.fetch_add(1, Ordering::Relaxed) + 1
+    }
+    fn radio_ticket(&self) -> u64 {
+        self.radio_generation.load(Ordering::Relaxed)
     }
 
     fn browse(&mut self, source: Source) {
@@ -408,10 +687,14 @@ impl Deck {
     }
 
     pub fn selected(&self) -> Option<&Track> {
-        if matches!(self.page, Page::Albums | Page::Playlists) {
-            None
-        } else {
-            self.rows().get(self.cursor)
+        match self.page {
+            Page::Albums | Page::Playlists => None,
+            Page::Queue => self.queue.tracks.get(self.cursor).or_else(|| {
+                self.queue
+                    .radio
+                    .get(self.cursor.saturating_sub(self.queue.tracks.len()))
+            }),
+            _ => self.catalog.get(self.cursor),
         }
     }
 
@@ -525,7 +808,19 @@ impl Deck {
         self.lyrics_open = false;
         self.lyric_scroll = 0;
         self.catalog_failed = false;
+        self.radio_loading = false;
         self.radio_pending = None;
+        self.radio_seed = None;
+        self.pending_radio_advance = false;
+        self.current_from_radio = false;
+        self.played_order.clear();
+        self.played_ids.clear();
+        self.played_keys.clear();
+        self.dismissed_ids.clear();
+        self.dismissed_keys.clear();
+        self.saved_library_ids.clear();
+        self.skipped_artists.clear();
+        self.affinity_artists.clear();
         self.liked.clear();
         self.like_probed.clear();
         self.shuffle_seen.clear();
@@ -533,9 +828,11 @@ impl Deck {
         self.queue = Queue::default();
         self.cursor = 0;
         self.next_ticket();
+        self.next_radio_ticket();
         self.audio.stop();
         self.spectrum.set_active(false);
         self.bands = None;
+        self.vinyl.reset();
     }
 
     fn unlock(&mut self) {
@@ -547,7 +844,7 @@ impl Deck {
                 .saved
                 .queue_current
                 .filter(|&i| i < self.queue.tracks.len());
-            self.queue.user_end = self.queue.current.map_or(0, |i| i + 1);
+            self.queue.user_end = self.queue.tracks.len();
             if let Some(vid) = self.now().map(|t| t.video_id.clone()) {
                 self.probe_like(&vid);
             }
@@ -627,6 +924,10 @@ impl Deck {
                 self.loading = false;
                 match result {
                     Ok(Items::Tracks(rows)) => {
+                        if self.page == Page::Library {
+                            self.saved_library_ids =
+                                rows.iter().map(|t| t.video_id.clone()).collect();
+                        }
                         self.catalog = rows;
                         self.status.clear();
                     }
@@ -644,26 +945,69 @@ impl Deck {
                     }
                 }
             }
-            Reply::UpNext(epoch, result) => {
-                if !self.live || epoch != self.epoch {
+            Reply::UpNext(ticket, epoch, seed_id, result) => {
+                if !self.live || epoch != self.epoch || ticket != self.radio_ticket() {
                     return;
                 }
+                self.radio_loading = false;
                 self.radio_pending = None;
+                let wants_advance = self.pending_radio_advance || self.sound.state == State::Ended;
+                self.pending_radio_advance = false;
                 match result {
-                    Ok(tracks) => {
-                        if let Some(first_new) = self.queue.append_radio(tracks) {
-                            self.save_state();
-                            if self.sound.state == State::Ended {
-                                self.play(first_new);
-                            } else {
-                                self.status = "Added Up Next radio tracks.".into();
+                    Ok(candidates) => {
+                        let seed = self
+                            .radio_seed
+                            .clone()
+                            .filter(|s| s.video_id == seed_id)
+                            .or_else(|| self.now().cloned());
+                        let Some(seed) = seed else {
+                            return;
+                        };
+                        let mut excluded_ids = self.played_ids.clone();
+                        excluded_ids.extend(self.dismissed_ids.iter().cloned());
+                        for t in self.queue.tracks.iter().chain(self.queue.radio.iter()) {
+                            excluded_ids.insert(t.video_id.clone());
+                        }
+                        let mut excluded_keys = self.played_keys.clone();
+                        excluded_keys.extend(self.dismissed_keys.iter().cloned());
+                        for t in self.queue.tracks.iter().chain(self.queue.radio.iter()) {
+                            excluded_keys.insert(core_song_key(&t.title, &t.artist));
+                        }
+                        let jitter_seed = self.next_rand() as u64;
+                        let ranked = rank_radio(
+                            candidates,
+                            &seed,
+                            &RadioContext {
+                                excluded_ids: &excluded_ids,
+                                excluded_keys: &excluded_keys,
+                                saved_ids: &self.saved_library_ids,
+                                skipped_artists: &self.skipped_artists,
+                                affinity_artists: &self.affinity_artists,
+                                rng_seed: jitter_seed,
+                                limit: 28,
+                            },
+                        );
+                        if !ranked.is_empty() {
+                            self.queue.radio.extend(ranked);
+                            self.queue.radio.truncate(32);
+                            self.queue.radio_seed_title = Some(seed.title);
+                            if wants_advance {
+                                self.play_next_radio();
+                            } else if self.status == "Finding next track..."
+                                || self.status == "Refreshing radio recommendations..."
+                            {
+                                self.status.clear();
                             }
+                        } else if wants_advance {
+                            self.status = "No more radio recommendations found.".into();
                         }
                     }
                     Err(e) => {
                         if e.is_expired() {
                             self.lock();
                             self.status = e.to_string();
+                        } else if wants_advance {
+                            self.status = "Could not load radio recommendations.".into();
                         }
                     }
                 }
@@ -715,9 +1059,280 @@ impl Deck {
         } else {
             None
         };
+        let now = Instant::now();
+        let dt = now.duration_since(self.vinyl.last_tick).as_secs_f32();
+        self.vinyl.last_tick = now;
+        self.vinyl.step(
+            dt,
+            self.live && self.sound.state == State::Playing,
+            self.motion,
+            now,
+        );
         if self.live && self.sound.state == State::Ended {
             self.on_track_ended();
         }
+    }
+
+    pub fn is_animating_fast(&self) -> bool {
+        self.live && self.vinyl.is_animating_fast()
+    }
+
+    pub fn audio_energy(&self) -> f32 {
+        if !self.live || self.sound.state != State::Playing {
+            return 0.0;
+        }
+        if let Some(bands) = &self.bands {
+            let sum: f32 = bands[..10].iter().sum();
+            return (sum / 10.0 * 1.35).clamp(0.0, 1.0);
+        }
+        if self.motion {
+            0.16 + 0.14 * ((self.frame as f32 * 0.16).sin() * 0.5 + 0.5)
+        } else {
+            0.0
+        }
+    }
+
+    pub fn vinyl_pose(&self) -> VinylPose {
+        let progress = if self.sound.duration > 0.0 {
+            (self.sound.elapsed / self.sound.duration).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        VinylPose {
+            angle: self.vinyl.angle,
+            pull_x: self.vinyl.pull_x,
+            pull_y: self.vinyl.pull_y,
+            hover: self.vinyl.hover,
+            light_angle: self.vinyl.light_angle,
+            grabbed: self.vinyl.grab.is_some(),
+            progress,
+            energy: self.audio_energy(),
+        }
+    }
+
+    pub fn is_disc_hovering(&self) -> bool {
+        self.vinyl.hovering && self.vinyl.grab.is_none()
+    }
+
+    pub fn is_disc_grabbed(&self) -> bool {
+        self.vinyl.grab.is_some()
+    }
+
+    pub fn vinyl_hud(&self) -> Option<&str> {
+        self.vinyl.hud.as_ref().map(|(s, _)| s.as_str())
+    }
+
+    fn scrub_duration_secs(&self) -> f64 {
+        if self.sound.duration > 1.0 {
+            self.sound.duration
+        } else {
+            self.now()
+                .and_then(|t| t.duration_secs)
+                .filter(|&s| s > 0)
+                .unwrap_or(180) as f64
+        }
+    }
+
+    pub fn disc_hover(&mut self, col: u16, row: u16, hit: DiscHit) -> bool {
+        if !self.live || self.help || self.input.is_some() || hit.bounds.is_empty() {
+            let was = self.vinyl.hovering || self.vinyl.light_angle.is_some();
+            self.vinyl.hovering = false;
+            self.vinyl.light_angle = None;
+            return was;
+        }
+        let inside = hit.bounds.contains((col, row).into());
+        let prev_hover = self.vinyl.hovering;
+        self.vinyl.hovering = inside;
+        if inside {
+            let px = f32::from(col) + 0.5;
+            let py = f32::from(row) + 0.5;
+            let anchor_cx = match hit.cx2 {
+                Some(cx2) if (px - cx2).abs() < (px - hit.cx).abs() => cx2,
+                _ => hit.cx,
+            };
+            let next_light = ((py - hit.cy) * 2.0).atan2(px - anchor_cx);
+            let changed = self
+                .vinyl
+                .light_angle
+                .is_none_or(|prev| (prev - next_light).abs() > 0.04);
+            self.vinyl.light_angle = Some(next_light);
+            prev_hover != inside || changed
+        } else {
+            let had_light = self.vinyl.light_angle.take().is_some();
+            prev_hover != inside || had_light
+        }
+    }
+
+    pub fn disc_down(&mut self, col: u16, row: u16, right_btn: bool, hit: DiscHit) -> bool {
+        if !self.live
+            || self.help
+            || self.input.is_some()
+            || hit.bounds.is_empty()
+            || !hit.bounds.contains((col, row).into())
+        {
+            return false;
+        }
+        let now = Instant::now();
+        let can_seek = matches!(self.sound.state, State::Playing | State::Paused);
+        if right_btn {
+            self.vinyl.spin_vel = (self.vinyl.spin_vel - 9.5).clamp(-24.0, 24.0);
+            if can_seek {
+                self.audio.seek(-10);
+                self.vinyl.hud = Some(("-10s".into(), now + Duration::from_millis(950)));
+            }
+            return true;
+        }
+        let px = f32::from(col) + 0.5;
+        let py = f32::from(row) + 0.5;
+        let anchor_cx = match hit.cx2 {
+            Some(cx2) if (px - cx2).abs() < (px - hit.cx).abs() => cx2,
+            _ => hit.cx,
+        };
+        let rest_cx = if hit.pullable {
+            anchor_cx - self.vinyl.pull_x
+        } else {
+            anchor_cx
+        };
+        let rest_cy = if hit.pullable {
+            hit.cy - self.vinyl.pull_y
+        } else {
+            hit.cy
+        };
+        let start_angle = ((py - rest_cy) * 2.0).atan2(px - rest_cx);
+        self.vinyl.hovering = true;
+        self.vinyl.spin_vel = 0.0;
+        self.vinyl.pull_vx = 0.0;
+        self.vinyl.pull_vy = 0.0;
+        self.vinyl.light_angle = Some(start_angle);
+        self.vinyl.grab = Some(GrabState {
+            start_x: px,
+            start_y: py,
+            last_x: px,
+            last_y: py,
+            base_pull_x: if hit.pullable { self.vinyl.pull_x } else { 0.0 },
+            base_pull_y: if hit.pullable { self.vinyl.pull_y } else { 0.0 },
+            last_angle: start_angle,
+            anchor_cx: rest_cx,
+            anchor_cy: rest_cy,
+            pullable: hit.pullable,
+            moved_max: 0.0,
+            accum_rad: 0.0,
+            scrubbing: false,
+            base_elapsed: self.sound.elapsed,
+            sent_delta_secs: 0,
+            last_seek_sent: now - Duration::from_secs(1),
+        });
+        true
+    }
+
+    pub fn disc_drag(&mut self, col: u16, row: u16) -> bool {
+        let Some(g) = self.vinyl.grab.as_mut() else {
+            return false;
+        };
+        let now = Instant::now();
+        let px = f32::from(col) + 0.5;
+        let py = f32::from(row) + 0.5;
+        let dx = px - g.last_x;
+        let dy = py - g.last_y;
+        let total = (px - g.start_x).hypot((py - g.start_y) * 1.6);
+        g.moved_max = g.moved_max.max(total);
+
+        let rx = px - g.anchor_cx;
+        let ry = (py - g.anchor_cy) * 2.0;
+        let rad_dist = rx.hypot(ry);
+        let cur_angle = ry.atan2(rx);
+        let d_theta = if rad_dist >= 2.2 {
+            wrap_angle(cur_angle - g.last_angle)
+        } else {
+            (dx + dy * 0.5) * 0.24
+        };
+        g.last_angle = cur_angle;
+        g.last_x = px;
+        g.last_y = py;
+        self.vinyl.light_angle = Some(cur_angle);
+
+        let pullable = g.pullable;
+        if pullable {
+            self.vinyl.pull_x = (g.base_pull_x + (px - g.start_x)).clamp(-58.0, 28.0);
+            self.vinyl.pull_y = (g.base_pull_y + (py - g.start_y)).clamp(-18.0, 18.0);
+            g.accum_rad += d_theta;
+            self.vinyl.angle = (self.vinyl.angle + d_theta + dx * 0.08).rem_euclid(TAU);
+            if g.accum_rad.abs() >= 0.42 {
+                g.scrubbing = true;
+            }
+        } else {
+            self.vinyl.pull_x = 0.0;
+            self.vinyl.pull_y = 0.0;
+            g.accum_rad += d_theta;
+            self.vinyl.angle = (self.vinyl.angle + d_theta).rem_euclid(TAU);
+            if g.accum_rad.abs() >= 0.14 {
+                g.scrubbing = true;
+            }
+        }
+
+        let scrubbing = g.scrubbing;
+        let accum_rad = g.accum_rad;
+        let base_elapsed = g.base_elapsed;
+        let sent_delta = g.sent_delta_secs;
+        let can_send = now.duration_since(g.last_seek_sent) >= Duration::from_millis(90);
+
+        if scrubbing && matches!(self.sound.state, State::Playing | State::Paused) {
+            let dur = self.scrub_duration_secs();
+            let secs_per_rev = (dur * 0.14).clamp(16.0, 48.0);
+            let scrub_secs = f64::from(accum_rad) / f64::from(TAU) * secs_per_rev;
+            let target = (base_elapsed + scrub_secs).clamp(0.0, dur);
+            let desired_delta = (target - base_elapsed).round() as i64;
+            let step = desired_delta - sent_delta;
+            if step != 0 && can_send {
+                self.audio.seek(step);
+                if let Some(g) = self.vinyl.grab.as_mut() {
+                    g.sent_delta_secs += step;
+                    g.last_seek_sent = now;
+                }
+            }
+            self.vinyl.hud = Some((
+                format_scrub(base_elapsed, target),
+                now + Duration::from_millis(1200),
+            ));
+        } else if pullable && self.vinyl.pull_x.hypot(self.vinyl.pull_y) > 4.5 {
+            self.vinyl.hud = Some((
+                "Circle to scrub · release to snap".into(),
+                now + Duration::from_millis(600),
+            ));
+        }
+        true
+    }
+
+    pub fn disc_up(&mut self) -> bool {
+        let Some(g) = self.vinyl.grab.take() else {
+            return false;
+        };
+        let now = Instant::now();
+        let can_seek = matches!(self.sound.state, State::Playing | State::Paused);
+        if g.moved_max < 1.8 {
+            self.vinyl.spin_vel = (self.vinyl.spin_vel + 9.5).clamp(-24.0, 24.0);
+            if can_seek {
+                self.audio.seek(10);
+                self.vinyl.hud = Some(("+10s".into(), now + Duration::from_millis(950)));
+            }
+        } else if g.scrubbing && can_seek {
+            let dur = self.scrub_duration_secs();
+            let secs_per_rev = (dur * 0.14).clamp(16.0, 48.0);
+            let scrub_secs = f64::from(g.accum_rad) / f64::from(TAU) * secs_per_rev;
+            let target = (g.base_elapsed + scrub_secs).clamp(0.0, dur);
+            let desired_delta = (target - g.base_elapsed).round() as i64;
+            let step = desired_delta - g.sent_delta_secs;
+            if step != 0 {
+                self.audio.seek(step);
+            }
+            self.vinyl.hud = Some((
+                format_scrub(g.base_elapsed, target),
+                now + Duration::from_millis(750),
+            ));
+        } else {
+            self.vinyl.hud = None;
+        }
+        true
     }
 
     fn on_track_ended(&mut self) {
@@ -740,48 +1355,167 @@ impl Deck {
         x.wrapping_mul(0x2545_f491_4f6c_dd1d) as usize
     }
 
+    fn record_played(&mut self, track: &Track) {
+        let id = track.video_id.clone();
+        let key = core_song_key(&track.title, &track.artist);
+        if self.played_ids.insert(id.clone()) {
+            self.played_keys.insert(key.clone());
+            self.played_order.push_back((id, key));
+            while self.played_order.len() > 140 {
+                if let Some((old_id, old_key)) = self.played_order.pop_front() {
+                    self.played_ids.remove(&old_id);
+                    self.played_keys.remove(&old_key);
+                }
+            }
+        }
+    }
+
+    fn note_artist_skip(&mut self, artist: &str) {
+        let key = primary_artist_key(artist);
+        if key.is_empty() {
+            return;
+        }
+        let slot = self.skipped_artists.entry(key.clone()).or_insert(0);
+        *slot = slot.saturating_add(1).min(4);
+        // Push immediate matching-artist songs back in the radio buffer so Next shifts vibe.
+        let mut other = Vec::with_capacity(self.queue.radio.len());
+        let mut pushed = Vec::new();
+        for t in self.queue.radio.drain(..) {
+            if primary_artist_key(&t.artist) == key {
+                pushed.push(t);
+            } else {
+                other.push(t);
+            }
+        }
+        other.extend(pushed);
+        self.queue.radio = other;
+    }
+
+    fn note_artist_affinity(&mut self, artist: &str) {
+        let key = primary_artist_key(artist);
+        if key.is_empty() {
+            return;
+        }
+        let slot = self.affinity_artists.entry(key).or_insert(0);
+        *slot = slot.saturating_add(1).min(3);
+    }
+
+    fn ensure_radio(&mut self, force_reseed: bool) {
+        if !self.live || !self.autoplay {
+            return;
+        }
+        let Some(seed) = self.now().cloned() else {
+            return;
+        };
+        if force_reseed {
+            self.queue.radio.clear();
+            self.queue.radio_seed_title = None;
+            self.radio_pending = None;
+        } else {
+            if self.queue.upcoming_count() > 2 || self.queue.radio.len() > 5 {
+                return;
+            }
+            if self.radio_pending.as_deref() == Some(seed.video_id.as_str()) {
+                return;
+            }
+        }
+        let ticket = self.next_radio_ticket();
+        self.radio_loading = true;
+        self.radio_pending = Some(seed.video_id.clone());
+        self.radio_seed = Some(seed.clone());
+        self.request(Request::UpNext(ticket, self.epoch, seed.video_id));
+    }
+
+    fn play_next_radio(&mut self) -> bool {
+        if self.queue.radio.is_empty() {
+            return false;
+        }
+        // When shuffle is on, pick slightly wider inside the top 5 high-relevance radio picks.
+        let pick_idx = if self.shuffle && self.queue.radio.len() > 1 {
+            self.next_rand() % self.queue.radio.len().min(5)
+        } else {
+            0
+        };
+        let track = self.queue.radio.remove(pick_idx);
+        let at = self.queue.push_radio_pick(track);
+        self.play_inner(at, true, false);
+        true
+    }
+
     fn advance(&mut self, from_eof: bool) {
         let len = self.queue.tracks.len();
         if len == 0 {
             return;
         }
-        if self.shuffle && len > 1 {
-            if let Some(cur) = self.queue.current {
-                self.shuffle_seen.insert(cur);
-            }
-            let candidates: Vec<usize> = (0..len)
-                .filter(|i| !self.shuffle_seen.contains(i))
-                .collect();
-            if !candidates.is_empty() {
-                let pick = candidates[self.next_rand() % candidates.len()];
-                self.play(pick);
-                return;
-            }
-            if self.repeat == Repeat::All || !from_eof {
-                self.shuffle_seen.clear();
-                let cur = self.queue.current.unwrap_or(0);
-                let mut pick = self.next_rand() % len;
-                if pick == cur {
-                    pick = (pick + 1) % len;
-                }
-                self.play(pick);
-                return;
+        // Record session taste feedback from the track we are leaving.
+        if let Some(cur_artist) = self.now().map(|t| t.artist.clone()) {
+            let finished = from_eof
+                || (self.sound.duration > 30.0 && self.sound.elapsed / self.sound.duration >= 0.70);
+            if finished {
+                self.note_artist_affinity(&cur_artist);
+            } else if self.current_from_radio
+                && self.sound.elapsed > 0.5
+                && self.sound.elapsed < 22.0
+            {
+                self.note_artist_skip(&cur_artist);
             }
         }
 
-        let next = self.queue.current.map_or(0, |i| i + 1);
-        if next < len {
-            self.play(next);
-        } else if self.repeat == Repeat::All {
-            self.play(0);
-        } else if self.autoplay {
-            if let Some(vid) = self.now().map(|t| t.video_id.clone()) {
-                if self.radio_pending.as_deref() != Some(vid.as_str()) {
-                    self.radio_pending = Some(vid.clone());
-                    self.status = "Loading Up Next radio...".into();
-                    self.request(Request::UpNext(self.epoch, vid));
-                }
+        let cur = self.queue.current;
+        let next = cur.map_or(0, |i| i + 1);
+        let manual_end = self.queue.user_end.min(len);
+
+        // 1. Always honor manually queued tracks (`A`) next, in order.
+        if next < manual_end {
+            self.play_inner(next, false, false);
+            return;
+        }
+
+        // 2. Remaining Album / Playlist context tracks (with shuffle if enabled).
+        if self.queue.context_label.is_some() && self.shuffle {
+            if let Some(c) = cur {
+                self.shuffle_seen.insert(c);
             }
+            let candidates: Vec<usize> = (0..len)
+                .filter(|i| !self.shuffle_seen.contains(i) && !(next..manual_end).contains(i))
+                .collect();
+            if !candidates.is_empty() {
+                let pick = candidates[self.next_rand() % candidates.len()];
+                self.play_inner(pick, false, false);
+                return;
+            }
+        } else if manual_end < len && next < len {
+            self.play_inner(next, false, false);
+            return;
+        }
+
+        // 3. Repeat All wraps the active queue/album/playlist.
+        if self.repeat == Repeat::All {
+            self.shuffle_seen.clear();
+            let pick = if self.shuffle && len > 1 {
+                let c = cur.unwrap_or(0);
+                let mut p = self.next_rand() % len;
+                if p == c {
+                    p = (p + 1) % len;
+                }
+                p
+            } else {
+                0
+            };
+            self.play_inner(pick, false, false);
+            return;
+        }
+
+        // 4. Smart YouTube Music Radio ("Up Next") recommendation algorithm.
+        if self.autoplay {
+            if self.play_next_radio() {
+                return;
+            }
+            self.pending_radio_advance = true;
+            self.status = "Finding next track...".into();
+            self.ensure_radio(false);
+        } else if !from_eof {
+            self.status = "Radio off · press U for smart Up Next.".into();
         }
     }
 
@@ -797,10 +1531,20 @@ impl Deck {
     }
 
     fn play(&mut self, at: usize) {
-        if let Some(t) = self.queue.tracks.get(at) {
+        self.play_inner(at, false, false);
+    }
+
+    fn play_inner(&mut self, at: usize, from_radio: bool, reseed_radio: bool) {
+        if let Some(t) = self.queue.tracks.get(at).cloned() {
             let vid = t.video_id.clone();
             self.queue.current = Some(at);
+            if self.queue.context_label.is_none() || at == self.queue.user_end {
+                self.queue.user_end = self.queue.user_end.max(at + 1);
+            }
+            self.current_from_radio = from_radio;
+            self.pending_radio_advance = false;
             self.shuffle_seen.insert(at);
+            self.record_played(&t);
             self.lyric_scroll = 0;
             self.audio.play(&vid);
             self.sound = self.audio.snapshot();
@@ -808,6 +1552,7 @@ impl Deck {
                 self.cursor = at;
             }
             self.probe_like(&vid);
+            self.ensure_radio(reseed_radio);
             self.save_state();
         }
     }
@@ -816,7 +1561,7 @@ impl Deck {
         if d > 0 {
             self.advance(false);
         } else if let Some(at) = self.queue.current.and_then(|i| i.checked_add_signed(d)) {
-            self.play(at);
+            self.play_inner(at, false, false);
         }
     }
 
@@ -824,7 +1569,8 @@ impl Deck {
         match self.page {
             Page::Albums => self.albums.len(),
             Page::Playlists => self.playlists.len(),
-            _ => self.rows().len(),
+            Page::Queue => self.queue.tracks.len() + self.queue.radio.len(),
+            _ => self.catalog.len(),
         }
     }
 
@@ -892,12 +1638,40 @@ impl Deck {
             if let Some(p) = self.playlists.get(self.cursor) {
                 self.browse(Source::Playlist(p.clone()));
             }
-        } else if !self.rows().is_empty() {
-            if self.page != Page::Queue {
-                self.shuffle_seen.clear();
-                self.queue.start(&self.catalog, self.cursor);
+        } else if self.page == Page::Queue {
+            if self.cursor < self.queue.tracks.len() {
+                self.play_inner(self.cursor, false, false);
+            } else {
+                let r_idx = self.cursor - self.queue.tracks.len();
+                if r_idx < self.queue.radio.len() {
+                    let chosen = self.queue.radio.remove(r_idx);
+                    let at = self.queue.push_radio_pick(chosen);
+                    // Jumping directly to a recommendation steers the radio vibe toward it.
+                    self.play_inner(at, true, true);
+                }
             }
-            self.play(self.cursor);
+        } else if !self.catalog.is_empty() {
+            self.shuffle_seen.clear();
+            match self.page {
+                Page::Release => {
+                    let label = self.release.as_ref().map(|a| a.title.clone());
+                    self.queue.start_context(&self.catalog, self.cursor, label);
+                    self.play_inner(self.cursor, false, false);
+                }
+                Page::Playlist => {
+                    let label = self.active_playlist.as_ref().map(|p| p.title.clone());
+                    self.queue.start_context(&self.catalog, self.cursor, label);
+                    self.play_inner(self.cursor, false, false);
+                }
+                // Library & Search play the chosen song cleanly and seed real Radio Up Next
+                // instead of dumping the entire saved list or search results into Queue.
+                _ => {
+                    if let Some(track) = self.catalog.get(self.cursor).cloned() {
+                        self.queue.start_single(track);
+                        self.play_inner(0, false, true);
+                    }
+                }
+            }
         }
     }
 
@@ -940,6 +1714,7 @@ impl Deck {
         if !self.live {
             return;
         }
+        self.vinyl.grab = None;
         self.help = false;
         self.zen = false;
         if self.input != Some(Input::Search) {
@@ -1027,6 +1802,7 @@ impl Deck {
         if !self.live {
             return;
         }
+        self.vinyl.grab = None;
         self.art_mode = self.art_mode.next();
         self.status = self.art_mode.label().into();
         self.save_state();
@@ -1063,11 +1839,18 @@ impl Deck {
             return;
         }
         self.autoplay = !self.autoplay;
-        self.status = if self.autoplay {
-            "Radio autoplay on.".into()
+        if self.autoplay {
+            self.status = "Smart radio autoplay on.".into();
+            self.ensure_radio(false);
         } else {
-            "Radio autoplay off.".into()
-        };
+            self.pending_radio_advance = false;
+            self.radio_loading = false;
+            self.radio_pending = None;
+            self.next_radio_ticket();
+            self.queue.radio.clear();
+            self.queue.radio_seed_title = None;
+            self.status = "Radio autoplay off.".into();
+        }
         self.save_state();
     }
 
@@ -1075,11 +1858,15 @@ impl Deck {
         if !self.live {
             return;
         }
-        let Some(vid) = self.lyric_track().map(|t| t.video_id.clone()) else {
+        let Some(track) = self.lyric_track().cloned() else {
             return;
         };
+        let vid = track.video_id;
         let next = !self.liked.get(&vid).copied().unwrap_or(false);
         self.liked.insert(vid.clone(), next);
+        if next {
+            self.note_artist_affinity(&track.artist);
+        }
         self.status = if next {
             "Liking..."
         } else {
@@ -1093,6 +1880,7 @@ impl Deck {
         if !self.live {
             return;
         }
+        self.vinyl.grab = None;
         self.input = None;
         self.editor.clear();
         self.help = !self.help;
@@ -1240,6 +2028,13 @@ impl Deck {
 
     fn retry(&mut self) {
         self.media_retry = self.media_retry.wrapping_add(1);
+        if self.page == Page::Queue && !self.lyrics_open && !self.zen {
+            if self.autoplay && self.now().is_some() {
+                self.status = "Refreshing radio recommendations...".into();
+                self.ensure_radio(true);
+            }
+            return;
+        }
         if self.lyrics_open || self.zen || !self.catalog_failed {
             self.status = "Reloading...".into();
             return;
@@ -1429,16 +2224,48 @@ impl Deck {
             Enter => self.activate(),
             Char('r') => self.retry(),
             Char('a') if !self.lyrics_open && !self.zen => {
-                if let Some(t) = self.rows().get(self.cursor).cloned() {
+                if self.page == Page::Queue && self.cursor >= self.queue.tracks.len() {
+                    let r_idx = self.cursor - self.queue.tracks.len();
+                    if r_idx < self.queue.radio.len() {
+                        let t = self.queue.radio.remove(r_idx);
+                        self.status = format!("Queued: {}", t.title);
+                        self.queue.add(t);
+                        self.move_by(0);
+                        self.save_state();
+                    }
+                } else if let Some(t) = self.selected().cloned() {
                     self.status = format!("Queued: {}", t.title);
                     self.queue.add(t);
                     self.save_state();
                 }
             }
             Char('d') if self.page == Page::Queue && !self.lyrics_open && !self.zen => {
-                if self.queue.remove(self.cursor) {
+                if self.cursor < self.queue.tracks.len() {
+                    if self.queue.remove(self.cursor) {
+                        self.move_by(0);
+                        self.save_state();
+                    }
+                } else {
+                    let r_idx = self.cursor - self.queue.tracks.len();
+                    if r_idx < self.queue.radio.len() {
+                        let dropped = self.queue.radio.remove(r_idx);
+                        self.dismissed_ids.insert(dropped.video_id.clone());
+                        self.dismissed_keys
+                            .insert(core_song_key(&dropped.title, &dropped.artist));
+                        self.note_artist_skip(&dropped.artist);
+                        self.move_by(0);
+                        self.status = format!("Dismissed: {}", dropped.title);
+                        self.ensure_radio(false);
+                    }
+                }
+            }
+            Char('c') if self.page == Page::Queue && !self.lyrics_open && !self.zen => {
+                let n = self.queue.clear_upcoming();
+                if n > 0 {
                     self.move_by(0);
                     self.save_state();
+                    self.status =
+                        format!("Cleared {n} queued track{}.", if n == 1 { "" } else { "s" });
                 }
             }
             Char('n') => self.skip(1),
@@ -1538,7 +2365,15 @@ mod tests {
         let mut terminal =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
         terminal
-            .draw(|f| crate::screen::draw(f, &d, &crate::media::Media::new(), &mut Vec::new()))
+            .draw(|f| {
+                crate::screen::draw(
+                    f,
+                    &d,
+                    &crate::media::Media::new(),
+                    &mut Vec::new(),
+                    &mut DiscHit::default(),
+                )
+            })
             .unwrap();
         let buf = terminal.backend().buffer();
         let text = buf.content.iter().map(|c| c.symbol()).collect::<String>();
@@ -1582,9 +2417,17 @@ mod tests {
         ));
 
         // Art mode, shuffle, repeat, zen
-        assert_eq!(d.art_mode, ArtMode::Ascii);
+        assert_eq!(d.art_mode, ArtMode::Hd);
         d.key(ch('v'));
         assert_eq!(d.art_mode, ArtMode::Braille);
+        d.key(ch('v'));
+        assert_eq!(d.art_mode, ArtMode::Ascii);
+        d.key(ch('v'));
+        assert_eq!(d.art_mode, ArtMode::Cassette);
+        d.key(ch('v'));
+        assert_eq!(d.art_mode, ArtMode::Turntable);
+        d.key(ch('v'));
+        assert_eq!(d.art_mode, ArtMode::Hd);
         d.key(ch('s'));
         assert!(d.shuffle);
         d.key(ch('o'));
@@ -1622,5 +2465,178 @@ mod tests {
         assert!(!d.apply_mpris(MprisCmd::SetRepeat(Repeat::Off)));
         assert_eq!(d.repeat, Repeat::Off);
         assert!(d.apply_mpris(MprisCmd::Quit));
+    }
+
+    #[test]
+    fn vinyl_click_seeks_plus_minus_10s_pull_springs_back_and_spin_scrubs() {
+        let (tx, work) = mpsc::channel();
+        let (_, rx) = mpsc::channel();
+        let mut d = Deck::with_channels(tx, rx, Arc::default());
+        d.receive(Reply::Restored(Ok(true)));
+        let _ = work.recv().unwrap();
+        d.queue.tracks.push(track("Vinyl Test"));
+        d.queue.current = Some(0);
+        d.sound.state = State::Playing;
+        d.sound.elapsed = 60.0;
+        d.sound.duration = 200.0;
+
+        let hit = DiscHit {
+            bounds: ratatui::layout::Rect::new(40, 5, 16, 12),
+            cx: 42.0,
+            cy: 11.0,
+            cx2: None,
+            pullable: true,
+        };
+
+        // 1. Simple left-click seeks +10s with positive spin kick.
+        assert!(d.disc_down(50, 11, false, hit));
+        assert!(d.disc_up());
+        assert_eq!(d.vinyl_hud(), Some("+10s"));
+        assert!(d.vinyl.spin_vel > 5.0);
+
+        // 2. Right-click seeks -10s with negative spin kick.
+        d.vinyl.spin_vel = 0.0;
+        assert!(d.disc_down(50, 11, true, hit));
+        assert_eq!(d.vinyl_hud(), Some("-10s"));
+        assert!(d.vinyl.spin_vel < -5.0);
+
+        // 3. Pull straight out of jacket, release -> elastic spring returns cleanly to (0, 0).
+        assert!(d.disc_down(50, 11, false, hit));
+        assert!(d.disc_drag(64, 11));
+        assert!(d.vinyl_pose().pull_x > 10.0);
+        assert!(d.is_disc_grabbed());
+        assert!(d.disc_up());
+        assert!(!d.is_disc_grabbed());
+        let now = Instant::now();
+        for _ in 0..80 {
+            d.vinyl.step(0.03, false, true, now);
+        }
+        let pose = d.vinyl_pose();
+        assert_eq!((pose.pull_x, pose.pull_y), (0.0, 0.0));
+
+        // 4. Rotary drag on cassette reel scrubs track position forward and updates angle.
+        let cass_hit = DiscHit {
+            bounds: ratatui::layout::Rect::new(30, 5, 36, 12),
+            cx: 40.0,
+            cy: 11.0,
+            cx2: Some(56.0),
+            pullable: false,
+        };
+        let a0 = d.vinyl_pose().angle;
+        assert!(d.disc_down(46, 11, false, cass_hit));
+        assert!(d.disc_drag(44, 13));
+        assert!(d.disc_drag(40, 14));
+        assert!(d.disc_drag(36, 13));
+        assert_ne!(d.vinyl_pose().angle, a0);
+        let hud = d.vinyl_hud().unwrap_or("");
+        assert!(hud.contains("1:00 →"), "expected scrub HUD, got {hud:?}");
+        assert!(d.disc_up());
+    }
+
+    #[test]
+    fn library_and_search_start_single_track_with_smart_radio_not_queue_dump() {
+        let mk = |id: &str, title: &str, artist: &str| Track {
+            video_id: id.into(),
+            title: title.into(),
+            artist: artist.into(),
+            album: None,
+            cover: None,
+            duration_secs: Some(210),
+        };
+        let (tx, work) = mpsc::channel();
+        let (_, rx) = mpsc::channel();
+        let mut d = Deck::with_channels(tx, rx, Arc::default());
+        d.receive(Reply::Restored(Ok(true)));
+        let _ = work.recv().unwrap(); // Library browse
+
+        // Load 3 saved Library tracks and play track 0 ("Iris").
+        d.receive(Reply::Rows(
+            d.ticket(),
+            Ok(Items::Tracks(vec![
+                mk("seed_111111", "Iris", "The Goo Goo Dolls"),
+                mk("saved_22222", "Saved Two", "Artist Two"),
+                mk("saved_33333", "Saved Three", "Artist Three"),
+            ])),
+        ));
+        d.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+
+        // Queue must hold ONLY the chosen song — NOT dump all saved Library tracks!
+        assert_eq!(d.queue.tracks.len(), 1);
+        assert_eq!(d.queue.upcoming_count(), 0);
+        assert_eq!(d.now().unwrap().title, "Iris");
+
+        // Immediate background radio request was triggered for the seed song.
+        let mut radio_req = None;
+        while let Ok(req) = work.try_recv() {
+            if let Request::UpNext(rt, ep, vid) = req {
+                radio_req = Some((rt, ep, vid));
+            }
+        }
+        let (rt, ep, vid) = radio_req.expect("expected immediate UpNext prefetch");
+        assert_eq!(vid, "seed_111111");
+
+        // Pressing Next while radio is still loading queues pending advance and auto-plays on reply.
+        d.shuffle = true; // Verify shuffle does NOT loop back into single-song history!
+        d.key(ch('n'));
+        assert!(d.pending_radio_advance);
+
+        d.receive(Reply::UpNext(
+            rt,
+            ep,
+            vid,
+            Ok(vec![
+                mk(
+                    "dup_1111111",
+                    "Iris (Official Music Video)",
+                    "The Goo Goo Dolls",
+                ),
+                mk("same_artist", "Better Days", "The Goo Goo Dolls"),
+                mk("rec_1111111", "Yellow", "Coldplay"),
+                mk("rec_2222222", "Creep", "Radiohead"),
+                mk("rec_3333333", "Wonderwall", "Oasis"),
+                mk("rec_4444444", "The Reason", "Hoobastank"),
+                mk("rec_5555555", "Yellow Live", "Coldplay"),
+            ]),
+        ));
+        assert!(!d.pending_radio_advance);
+        let playing_after_next = d.now().unwrap().clone();
+        assert_ne!(playing_after_next.video_id, "seed_111111");
+        assert_ne!(playing_after_next.video_id, "dup_1111111");
+        assert!(d.current_from_radio);
+
+        // Quick-skipping a radio track (<22s) pushes that artist back in `queue.radio`.
+        d.shuffle = false;
+        d.sound.elapsed = 8.0;
+        let skipped_artist = primary_artist_key(&playing_after_next.artist);
+        d.key(ch('n'));
+        assert!(d.skipped_artists.get(&skipped_artist).copied().unwrap_or(0) >= 1);
+        assert_ne!(primary_artist_key(&d.now().unwrap().artist), skipped_artist);
+
+        // Manual `A` queue addition always plays BEFORE radio picks.
+        let manual = mk("man_1111111", "Manually Queued", "Special Artist");
+        d.queue.add(manual);
+        assert_eq!(d.queue.upcoming_count(), 1);
+        d.key(ch('n'));
+        assert_eq!(d.now().unwrap().video_id, "man_1111111");
+        assert_eq!(d.queue.upcoming_count(), 0);
+
+        // Album (`Page::Release`) still loads full sequential album context.
+        d.page = Page::Release;
+        d.release = Some(Album {
+            id: "MPREb_test".into(),
+            title: "Test Album".into(),
+            artist: "Band".into(),
+            cover: None,
+        });
+        d.catalog = vec![
+            mk("alb_1111111", "Track 1", "Band"),
+            mk("alb_2222222", "Track 2", "Band"),
+            mk("alb_3333333", "Track 3", "Band"),
+        ];
+        d.cursor = 0;
+        d.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(d.queue.tracks.len(), 3);
+        assert_eq!(d.queue.upcoming_count(), 2);
+        assert_eq!(d.queue.context_label.as_deref(), Some("Test Album"));
     }
 }

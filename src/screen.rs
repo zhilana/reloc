@@ -273,14 +273,17 @@ fn kinetic_spans(
     spans
 }
 
-/// Per-grapheme progressive illumination for the active synced lyric line.
+/// Liquid per-grapheme Gaussian monochrome illumination for the active synced lyric line.
 /// Driven strictly by real LRC timestamps and mpv elapsed time (+ user sync offset).
+#[allow(clippy::too_many_arguments)]
 fn active_lyric_spans(
     text: &str,
+    char_offset: usize,
+    total_chars: usize,
     elapsed_ms: u64,
     cue_ms: u64,
     next_ms: u64,
-    frame: usize,
+    energy: f32,
     motion: bool,
     playing: bool,
 ) -> Vec<Span<'static>> {
@@ -291,34 +294,127 @@ fn active_lyric_spans(
     if !motion || !playing {
         return vec![Span::styled(text.to_owned(), bold(WHITE))];
     }
-    let len = gs.len();
-    let since = elapsed_ms.saturating_sub(cue_ms);
-    let span_ms = next_ms.saturating_sub(cue_ms).clamp(1200, 12000) as f64;
-    let entry_frac = (since as f64 / 300.).clamp(0., 1.);
-    let entry_pos = entry_frac * (len as f64 + 3.);
-    let progress = (since as f64 / (span_ms * 0.86)).clamp(0., 1.);
-    let crest = progress * len as f64;
-    let pulse = (frame % 12) < 6;
+    let total = total_chars.max(gs.len()).max(1) as f64;
+    let since = elapsed_ms.saturating_sub(cue_ms) as f64;
+    let span_ms = next_ms.saturating_sub(cue_ms).clamp(1100, 14000) as f64;
+    let entry_frac = (since / 360.0).clamp(0.0, 1.0);
+    // Ease-out cubic reveal sweep when a new lyric line enters.
+    let entry_ease = 1.0 - (1.0 - entry_frac).powi(3);
+    let entry_pos = entry_ease * (total + 3.5);
+    let progress = (since / (span_ms * 0.88)).clamp(0.0, 1.0);
+    let crest = progress * total;
+    let glow_boost = f64::from(energy.clamp(0.0, 1.0)) * 12.0;
 
-    let mut spans = Vec::with_capacity(len);
+    let mut spans = Vec::with_capacity(gs.len());
     for (i, g) in gs.into_iter().enumerate() {
-        let x = i as f64;
-        let style = if entry_frac < 1. && x > entry_pos {
-            fg(Color::Rgb(112, 112, 112))
-        } else if entry_frac < 1. && (x - entry_pos).abs() <= 1.5 {
+        let x = (char_offset + i) as f64;
+        let style = if entry_frac < 1.0 && x > entry_pos {
+            let trail = ((x - entry_pos) / 4.0).clamp(0.0, 1.0);
+            let lum = (168.0 - trail * 64.0).round() as u8;
+            fg(Color::Rgb(lum, lum, lum))
+        } else if entry_frac < 1.0 && (x - entry_pos).abs() <= 1.6 {
             bold(WHITE).bg(HALO)
-        } else if (x - crest).abs() < 1.15 && progress < 0.99 {
-            bold(WHITE)
-                .bg(if pulse { Color::Rgb(44, 44, 44) } else { HALO })
-                .add_modifier(Modifier::UNDERLINED)
-        } else if x < crest {
-            bold(WHITE)
         } else {
-            bold(Color::Rgb(176, 176, 176))
+            let d = x - crest;
+            let gauss = (-d * d / 5.5).exp();
+            if progress < 0.995 && d.abs() <= 2.3 {
+                // Soft 3-step grayscale ambient halo around the live singing crest (no underline).
+                let bg = if gauss > 0.72 {
+                    let v = (42.0 + glow_boost).min(58.0).round() as u8;
+                    Color::Rgb(v, v, v)
+                } else if gauss > 0.42 {
+                    HALO
+                } else {
+                    Color::Rgb(16, 16, 16)
+                };
+                bold(WHITE).bg(bg)
+            } else if d < 0.0 {
+                let lum = (238.0 + gauss * 17.0).min(255.0).round() as u8;
+                bold(Color::Rgb(lum, lum, lum))
+            } else {
+                // Smooth cosine/Gaussian falloff ahead of the crest for high legibility.
+                let lum = (164.0 + gauss * 91.0).min(255.0).round() as u8;
+                bold(Color::Rgb(lum, lum, lum))
+            }
         };
         spans.push(Span::styled(g.to_owned(), style));
     }
     spans
+}
+
+/// Breathing monochrome orbs for lyric intros and instrumental interludes.
+fn interlude_orb_spans(
+    frame: usize,
+    until_next_ms: Option<u64>,
+    energy: f32,
+    motion: bool,
+) -> Vec<Span<'static>> {
+    let t = (frame % 4096) as f32 * 0.16;
+    let countdown = until_next_ms.filter(|&ms| ms <= 3000 && ms > 0);
+    let mut spans = Vec::with_capacity(5);
+    for i in 0..3 {
+        if i > 0 {
+            spans.push(Span::styled("  ", fg(ASH)));
+        }
+        let wave = if motion {
+            ((t - i as f32 * 0.85).sin() * 0.5 + 0.5).powi(2)
+        } else if i == 1 {
+            0.9
+        } else {
+            0.25
+        };
+        let lit_by_count = countdown.is_some_and(|ms| {
+            let passed = 3000 - ms;
+            passed >= (i as u64) * 900
+        });
+        let level = if lit_by_count {
+            (0.85 + energy * 0.15).min(1.0)
+        } else {
+            (wave * 0.78 + energy * 0.28).clamp(0.0, 1.0)
+        };
+        let glyph = if level > 0.62 {
+            "●"
+        } else if level > 0.30 {
+            "○"
+        } else {
+            "·"
+        };
+        let lum = (68.0 + level * 187.0).min(255.0).round() as u8;
+        let st = if level > 0.68 {
+            bold(Color::Rgb(lum, lum, lum))
+        } else {
+            fg(Color::Rgb(lum, lum, lum))
+        };
+        spans.push(Span::styled(glyph, st));
+    }
+    spans
+}
+
+/// Delicate centered monochrome progress hairline beneath the active synced lyric cue.
+fn lyric_cue_hairline(
+    width: usize,
+    elapsed_ms: u64,
+    cue_ms: u64,
+    next_ms: u64,
+    energy: f32,
+) -> Line<'static> {
+    let w = width.clamp(10, 34);
+    let span_ms = next_ms.saturating_sub(cue_ms).clamp(1100, 14000) as f64;
+    let p = (elapsed_ms.saturating_sub(cue_ms) as f64 / span_ms).clamp(0.0, 1.0);
+    let pos = (p * (w.saturating_sub(1)) as f64).round() as usize;
+    let bead_lum = (205.0 + energy * 50.0).min(255.0).round() as u8;
+    let fill_lum = (118.0 + energy * 34.0).min(168.0).round() as u8;
+    Line::from(vec![
+        Span::styled(
+            "─".repeat(pos),
+            fg(Color::Rgb(fill_lum, fill_lum, fill_lum)),
+        ),
+        Span::styled("•", bold(Color::Rgb(bead_lum, bead_lum, bead_lum))),
+        Span::styled(
+            "─".repeat(w.saturating_sub(pos + 1)),
+            fg(Color::Rgb(30, 30, 30)),
+        ),
+    ])
 }
 
 fn effective_lyric_ms(d: &Deck) -> u64 {
@@ -349,10 +445,11 @@ fn draw_header(f: &mut Frame, area: Rect, d: &Deck, hits: &mut Vec<Hit>) {
         return;
     }
 
-    let queue_lbl = if d.queue.tracks.is_empty() {
+    let upcoming = d.queue.upcoming_count();
+    let queue_lbl = if upcoming == 0 {
         "Queue".to_owned()
     } else {
-        format!("Queue ({})", d.queue.tracks.len())
+        format!("Queue ({upcoming})")
     };
     let tabs: [(&str, bool, Action); 5] = [
         (
@@ -621,7 +718,15 @@ fn draw_gate(f: &mut Frame, area: Rect, d: &Deck) {
     f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), pad);
 }
 
-fn draw_stage(f: &mut Frame, area: Rect, d: &Deck, m: &Media, hits: &mut Vec<Hit>) {
+fn draw_stage(
+    f: &mut Frame,
+    area: Rect,
+    free_bounds: Rect,
+    d: &Deck,
+    m: &Media,
+    hits: &mut Vec<Hit>,
+    disc_hit: &mut sleeve::DiscHit,
+) {
     if area.width < 12 || area.height < 6 {
         return;
     }
@@ -641,6 +746,32 @@ fn draw_stage(f: &mut Frame, area: Rect, d: &Deck, m: &Media, hits: &mut Vec<Hit
     let playing = d.sound.state == State::Playing;
     let loading_audio = d.sound.state == State::Loading;
 
+    let (primary, secondary) = if d.page == Page::Playlists && !d.lyrics_open && !d.zen {
+        if let Some(p) = d.playlists.get(d.cursor) {
+            (p.title.as_str(), "")
+        } else {
+            ("", "")
+        }
+    } else if d.page == Page::Release && !d.lyrics_open && !d.zen {
+        if let Some(t) = d.selected() {
+            (t.title.as_str(), t.artist.as_str())
+        } else if let Some(rel) = &d.release {
+            (rel.title.as_str(), rel.artist.as_str())
+        } else {
+            ("", "")
+        }
+    } else if d.lyrics_open || d.zen {
+        if let Some(t) = d.lyric_track() {
+            (t.title.as_str(), t.artist.as_str())
+        } else {
+            ("", "")
+        }
+    } else if let Some(t) = focused_track {
+        (t.title.as_str(), t.artist.as_str())
+    } else {
+        ("", "")
+    };
+
     let spec_h = if inner.height >= 15 { 3 } else { 0 };
     let gap_h = u16::from(spec_h > 0 && inner.height >= 17);
     let caption_h = if inner.height >= 11 {
@@ -659,45 +790,11 @@ fn draw_stage(f: &mut Frame, area: Rect, d: &Deck, m: &Media, hits: &mut Vec<Hit
     ])
     .split(inner);
 
-    match cover_state {
-        Some(Ok(cover)) => {
-            sleeve::draw_sleeve_vinyl_3d_mode(
-                f,
-                chunks[0],
-                cover,
-                d.frame,
-                playing && d.motion,
-                d.art_mode,
-            );
-        }
-        Some(Err(_)) | None => {
-            sleeve::draw_turntable_3d(f, chunks[0], d.frame, playing && d.motion);
-        }
-    }
-
+    // Paint caption and spectrum before stage art so a grabbed/pulled vinyl floats
+    // smoothly over everything inside `free_bounds` with its cast drop shadow.
     if caption_h > 0 {
         let w = chunks[2].width as usize;
         let mut lines = Vec::new();
-        let (primary, secondary) = if d.page == Page::Playlists {
-            if let Some(p) = d.playlists.get(d.cursor) {
-                (p.title.as_str(), "")
-            } else {
-                ("", "")
-            }
-        } else if d.page == Page::Release {
-            if let Some(t) = d.selected() {
-                (t.title.as_str(), t.artist.as_str())
-            } else if let Some(rel) = &d.release {
-                (rel.title.as_str(), rel.artist.as_str())
-            } else {
-                ("", "")
-            }
-        } else if let Some(t) = focused_track {
-            (t.title.as_str(), t.artist.as_str())
-        } else {
-            ("", "")
-        };
-
         if !primary.is_empty() {
             let age = d.frame.saturating_sub(d.entered_at);
             lines.push(Line::from(kinetic_spans(
@@ -706,10 +803,10 @@ fn draw_stage(f: &mut Frame, area: Rect, d: &Deck, m: &Media, hits: &mut Vec<Hit
                 d.frame,
                 d.motion,
                 false,
-                playing && d.page != Page::Playlists,
+                playing && (d.lyrics_open || d.zen || d.page != Page::Playlists),
             )));
         }
-        if d.page == Page::Playlists {
+        if d.page == Page::Playlists && !d.lyrics_open && !d.zen {
             if let Some(cnt) = d.playlists.get(d.cursor).and_then(|p| p.count) {
                 lines.push(Line::styled(format!("{cnt} tracks"), fg(DIM)));
             }
@@ -717,7 +814,7 @@ fn draw_stage(f: &mut Frame, area: Rect, d: &Deck, m: &Media, hits: &mut Vec<Hit
             lines.push(Line::styled(clip(secondary, w), fg(DIM)));
         }
 
-        if caption_h >= 4 && d.page != Page::Playlists {
+        if caption_h >= 4 && (d.lyrics_open || d.zen || d.page != Page::Playlists) {
             lines.push(Line::default());
             let live_lyric = if !d.lyrics_open && !d.zen {
                 if let Some(Ok(Lyrics::Synced(cues))) = m.sheet(d) {
@@ -734,7 +831,12 @@ fn draw_stage(f: &mut Frame, area: Rect, d: &Deck, m: &Media, hits: &mut Vec<Hit
             };
             if let Some(line) = live_lyric {
                 lines.push(Line::styled(line, fg(SILVER)));
-            } else if let Some(alb) = focused_track.and_then(|t| t.album.as_deref()) {
+            } else if let Some(alb) = d
+                .lyric_track()
+                .filter(|_| d.lyrics_open || d.zen)
+                .or(focused_track)
+                .and_then(|t| t.album.as_deref())
+            {
                 lines.push(Line::styled(clip(alb, w), fg(ASH)));
             } else if matches!(cover_state, Some(Err(_))) {
                 lines.push(Line::styled("Artwork unavailable · R to retry", fg(ASH)));
@@ -755,6 +857,47 @@ fn draw_stage(f: &mut Frame, area: Rect, d: &Deck, m: &Media, hits: &mut Vec<Hit
             playing,
             loading_audio,
             d.bands.as_ref(),
+        );
+    }
+
+    let cover_ok = match cover_state {
+        Some(Ok(c)) => Some(c),
+        _ => None,
+    };
+    let hit = sleeve::draw_stage_art_interactive(
+        f,
+        chunks[0],
+        free_bounds,
+        cover_ok,
+        d.art_mode,
+        d.vinyl_pose(),
+        primary,
+    );
+    *disc_hit = hit;
+
+    // Show quiet transient interaction badge only while hovering, grabbing, or seeking.
+    let cue_line = if let Some(hud) = d.vinyl_hud() {
+        let style = if d.is_disc_grabbed() {
+            bold(WHITE).bg(WELL)
+        } else {
+            bold(SILVER).bg(VOID)
+        };
+        Some((format!(" {hud} "), style))
+    } else if d.is_disc_hovering() {
+        let msg = if hit.pullable {
+            "Click +10s · Right -10s · Drag pull / spin"
+        } else {
+            "Click +10s · Right -10s · Drag to spin"
+        };
+        Some((msg.to_owned(), fg(ASH)))
+    } else {
+        None
+    };
+    if let Some((text, style)) = cue_line {
+        let w = chunks[1].width as usize;
+        f.render_widget(
+            Paragraph::new(Line::styled(clip(&text, w), style)).alignment(Alignment::Center),
+            chunks[1],
         );
     }
 }
@@ -878,6 +1021,385 @@ fn draw_playlists(f: &mut Frame, area: Rect, d: &Deck, hits: &mut Vec<Hit>) {
         }
         f.render_widget(Paragraph::new(Line::from(spans)).style(row_style), row_rect);
         push_hit(hits, row_rect, Action::Item(at));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_queue_row(
+    f: &mut Frame,
+    row_rect: Rect,
+    d: &Deck,
+    track: &crate::music::Track,
+    cursor_idx: usize,
+    lead: String,
+    is_current: bool,
+    dimmed: bool,
+    age: usize,
+    hits: &mut Vec<Hit>,
+) {
+    let sel = cursor_idx == d.cursor;
+    let row_bg = if sel { SEL_BG } else { VOID };
+    let row_style = if sel {
+        bold(VOID).bg(SEL_BG)
+    } else {
+        fg(if dimmed { DIM } else { SILVER }).bg(VOID)
+    };
+    let liked_mark = if d.is_liked(&track.video_id) == Some(true) {
+        "♥ "
+    } else {
+        ""
+    };
+    let dur = format_secs(track.duration_secs);
+    let show_dur = row_rect.width >= 36;
+    let dur_w = if show_dur { 7usize } else { 0 };
+    let prefix = format!(" {lead}  ");
+    let prefix_w = prefix.width() + liked_mark.width();
+    let content_w = (row_rect.width as usize).saturating_sub(prefix_w + dur_w + 1);
+
+    let show_artist = content_w >= 26 && !track.artist.is_empty();
+    let (title_w, artist_w) = if show_artist {
+        let tw = (content_w * 58 / 100).max(10);
+        let aw = content_w.saturating_sub(tw + 3);
+        (tw, aw)
+    } else {
+        (content_w, 0)
+    };
+
+    let title_str = clip(&track.title, title_w);
+    let title_pad = title_w.saturating_sub(title_str.width());
+
+    let mut spans = vec![Span::styled(
+        prefix,
+        if sel {
+            bold(VOID).bg(SEL_BG)
+        } else if is_current {
+            bold(WHITE).bg(VOID)
+        } else {
+            fg(ASH).bg(VOID)
+        },
+    )];
+    if !liked_mark.is_empty() {
+        spans.push(Span::styled(
+            liked_mark,
+            if sel {
+                bold(VOID).bg(SEL_BG)
+            } else {
+                bold(WHITE).bg(VOID)
+            },
+        ));
+    }
+    if sel {
+        spans.extend(kinetic_spans(
+            &title_str,
+            age,
+            d.frame,
+            d.motion,
+            true,
+            is_current && d.sound.state == State::Playing,
+        ));
+    } else if is_current {
+        spans.push(Span::styled(title_str, bold(WHITE).bg(VOID)));
+    } else if dimmed {
+        spans.push(Span::styled(title_str, fg(SILVER).bg(VOID)));
+    } else {
+        spans.push(Span::styled(title_str, fg(INK).bg(VOID)));
+    }
+    if title_pad > 0 {
+        spans.push(Span::styled(
+            " ".repeat(title_pad),
+            Style::default().bg(row_bg),
+        ));
+    }
+    if show_artist && artist_w > 0 {
+        let artist_str = clip(&track.artist, artist_w);
+        let artist_pad = artist_w.saturating_sub(artist_str.width());
+        spans.push(Span::styled(
+            " · ",
+            if sel {
+                fg(Color::Rgb(84, 84, 84)).bg(SEL_BG)
+            } else {
+                fg(ASH).bg(VOID)
+            },
+        ));
+        spans.push(Span::styled(
+            artist_str,
+            if sel {
+                fg(Color::Rgb(54, 54, 54)).bg(SEL_BG)
+            } else {
+                fg(if dimmed { ASH } else { DIM }).bg(VOID)
+            },
+        ));
+        if artist_pad > 0 {
+            spans.push(Span::styled(
+                " ".repeat(artist_pad),
+                Style::default().bg(row_bg),
+            ));
+        }
+    }
+    if show_dur {
+        spans.push(Span::styled(
+            format!(" {dur:>5} "),
+            if sel {
+                fg(Color::Rgb(62, 62, 62)).bg(SEL_BG)
+            } else {
+                fg(ASH).bg(VOID)
+            },
+        ));
+    }
+    f.render_widget(Paragraph::new(Line::from(spans)).style(row_style), row_rect);
+    push_hit(hits, row_rect, Action::Item(cursor_idx));
+}
+
+fn draw_queue(f: &mut Frame, area: Rect, d: &Deck, hits: &mut Vec<Hit>) {
+    if area.width < 12 || area.height < 4 {
+        return;
+    }
+    let inner = Rect::new(
+        area.x + 2,
+        area.y + 1,
+        area.width.saturating_sub(4),
+        area.height.saturating_sub(1),
+    );
+    if inner.is_empty() {
+        return;
+    }
+
+    let head = Rect::new(inner.x, inner.y, inner.width, 1);
+    let upcoming = d.queue.upcoming_count();
+    let badge = match (upcoming, d.autoplay, d.radio_loading) {
+        (0, true, true) => "Radio · loading".to_owned(),
+        (0, true, false) if !d.queue.radio.is_empty() => "Radio · auto".to_owned(),
+        (0, false, _) => "Radio off".to_owned(),
+        (n, true, _) if n > 0 => format!("{n} queued · Radio"),
+        (n, false, _) if n > 0 => format!("{n} queued"),
+        _ => String::new(),
+    };
+    let bw = badge.width() as u16;
+    f.render_widget(Paragraph::new("Queue").style(bold(INK)), head);
+    if bw > 0 && head.width > bw + 2 {
+        f.render_widget(
+            Paragraph::new(badge)
+                .alignment(Alignment::Right)
+                .style(fg(ASH)),
+            Rect::new(head.right() - bw, head.y, bw, 1),
+        );
+    }
+    if inner.height < 3 {
+        return;
+    }
+    hline(f, Rect::new(inner.x, inner.y + 1, inner.width, 1));
+    let list_area = Rect::new(inner.x, inner.y + 2, inner.width, inner.height - 2);
+
+    if d.queue.tracks.is_empty() && d.queue.radio.is_empty() {
+        f.render_widget(
+            Paragraph::new("\nQueue is empty. Play a song for smart Radio, or press A to queue.")
+                .style(fg(DIM))
+                .wrap(Wrap { trim: false }),
+            list_area,
+        );
+        return;
+    }
+
+    enum QRow<'a> {
+        Blank,
+        Section(String),
+        Note(String),
+        Track {
+            idx: usize,
+            track: &'a crate::music::Track,
+            lead: String,
+            is_current: bool,
+            dimmed: bool,
+        },
+    }
+
+    let mut items: Vec<QRow<'_>> = Vec::new();
+    let mut selected_visual_row = 0usize;
+    let cur = d.queue.current;
+    let len = d.queue.tracks.len();
+    let user_end = d.queue.user_end.min(len);
+
+    // 1. Played history (before `current`)
+    if let Some(c) = cur {
+        if c > 0 {
+            items.push(QRow::Section("History".into()));
+            for i in 0..c {
+                if i == d.cursor {
+                    selected_visual_row = items.len();
+                }
+                items.push(QRow::Track {
+                    idx: i,
+                    track: &d.queue.tracks[i],
+                    lead: format!("{:02}", i + 1),
+                    is_current: false,
+                    dimmed: true,
+                });
+            }
+        }
+        // 2. Currently playing track
+        if let Some(t) = d.queue.tracks.get(c) {
+            if c > 0 {
+                items.push(QRow::Blank);
+                items.push(QRow::Section("Now Playing".into()));
+            }
+            if c == d.cursor {
+                selected_visual_row = items.len();
+            }
+            let lead = if d.sound.state == State::Playing {
+                EQ_BARS[(d.frame / 2) % EQ_BARS.len()].to_owned()
+            } else if d.sound.state == State::Paused {
+                "||".into()
+            } else {
+                " >".into()
+            };
+            items.push(QRow::Track {
+                idx: c,
+                track: t,
+                lead,
+                is_current: true,
+                dimmed: false,
+            });
+        }
+    }
+
+    // 3. Manually queued tracks (`A`)
+    let man_start = cur.map_or(0, |c| c + 1);
+    if man_start < user_end {
+        if cur.is_some() {
+            items.push(QRow::Blank);
+            items.push(QRow::Section("Up Next · Your Queue".into()));
+        }
+        for (n, i) in (man_start..user_end).enumerate() {
+            if i == d.cursor {
+                selected_visual_row = items.len();
+            }
+            items.push(QRow::Track {
+                idx: i,
+                track: &d.queue.tracks[i],
+                lead: format!("{:02}", n + 1),
+                is_current: false,
+                dimmed: false,
+            });
+        }
+    }
+
+    // 4. Album / Playlist context tracks (ONLY when playing from a Release or Playlist)
+    let ctx_start = user_end.max(man_start);
+    if ctx_start < len {
+        let lbl = match &d.queue.context_label {
+            Some(name) if !name.is_empty() => format!("Next from {name}"),
+            _ => "Up Next".into(),
+        };
+        if !items.is_empty() {
+            items.push(QRow::Blank);
+        }
+        items.push(QRow::Section(lbl));
+        for (n, i) in (ctx_start..len).enumerate() {
+            if i == d.cursor {
+                selected_visual_row = items.len();
+            }
+            items.push(QRow::Track {
+                idx: i,
+                track: &d.queue.tracks[i],
+                lead: format!("{:02}", n + 1),
+                is_current: false,
+                dimmed: false,
+            });
+        }
+    }
+
+    // 5. Smart Radio ("Up Next") recommendations — clearly separated from manual queue!
+    if d.autoplay && d.now().is_some() {
+        let radio_heading = match &d.queue.radio_seed_title {
+            Some(seed) if !seed.is_empty() => format!("Up Next · Radio for {seed}"),
+            _ => "Up Next · Radio".into(),
+        };
+        if !items.is_empty() {
+            items.push(QRow::Blank);
+        }
+        items.push(QRow::Section(radio_heading));
+        if d.queue.radio.is_empty() {
+            if d.radio_loading {
+                let spin = SPINNER[d.frame % 4];
+                items.push(QRow::Note(format!(" {spin} Finding similar tracks...")));
+            } else {
+                items.push(QRow::Note(" Press R to load recommendations".into()));
+            }
+        } else {
+            for (ri, t) in d.queue.radio.iter().enumerate() {
+                let idx = len + ri;
+                if idx == d.cursor {
+                    selected_visual_row = items.len();
+                }
+                items.push(QRow::Track {
+                    idx,
+                    track: t,
+                    lead: " ~".into(),
+                    is_current: false,
+                    dimmed: true,
+                });
+            }
+        }
+    } else if !d.autoplay && d.now().is_some() && upcoming == 0 {
+        if !items.is_empty() {
+            items.push(QRow::Blank);
+        }
+        items.push(QRow::Section("Up Next".into()));
+        items.push(QRow::Note(
+            " Radio off · press U for smart recommendations".into(),
+        ));
+    }
+
+    let view_h = list_area.height as usize;
+    let start = selected_visual_row
+        .saturating_sub(view_h / 2)
+        .min(items.len().saturating_sub(view_h));
+    let age = d.frame.saturating_sub(d.entered_at);
+
+    for (vy, row_rect) in list_area.rows().enumerate() {
+        let Some(row) = items.get(start + vy) else {
+            break;
+        };
+        match row {
+            QRow::Blank => (),
+            QRow::Section(label) => {
+                let w = row_rect.width as usize;
+                let text = clip(&format!(" {label}"), w.saturating_sub(4));
+                let rule_n = w.saturating_sub(text.width() + 2);
+                let line = Line::from(vec![
+                    Span::styled(text, fg(ASH).bg(VOID)),
+                    Span::styled(" ", Style::default().bg(VOID)),
+                    Span::styled("─".repeat(rule_n), fg(Color::Rgb(26, 26, 26)).bg(VOID)),
+                ]);
+                f.render_widget(Paragraph::new(line), row_rect);
+            }
+            QRow::Note(msg) => {
+                f.render_widget(
+                    Paragraph::new(clip(msg, row_rect.width as usize)).style(fg(ASH).bg(VOID)),
+                    row_rect,
+                );
+            }
+            QRow::Track {
+                idx,
+                track,
+                lead,
+                is_current,
+                dimmed,
+            } => {
+                draw_queue_row(
+                    f,
+                    row_rect,
+                    d,
+                    track,
+                    *idx,
+                    lead.clone(),
+                    *is_current,
+                    *dimmed,
+                    age,
+                    hits,
+                );
+            }
+        }
     }
 }
 
@@ -1486,26 +2008,41 @@ fn draw_lyrics_canvas(
     }
 }
 
-fn draw_lyrics(f: &mut Frame, area: Rect, d: &Deck, m: &Media, hits: &mut Vec<Hit>) {
+fn draw_lyrics(
+    f: &mut Frame,
+    area: Rect,
+    d: &Deck,
+    m: &Media,
+    hits: &mut Vec<Hit>,
+    disc_hit: &mut sleeve::DiscHit,
+) {
     let split = area.width >= 76;
     if split {
-        let side = (area.width * 36 / 100).clamp(28, 44);
+        let side = (area.width * 40 / 100).clamp(30, 50);
         let cols = Layout::horizontal([
             Constraint::Length(side),
             Constraint::Length(1),
             Constraint::Min(30),
         ])
         .split(area);
-        draw_stage(f, cols[0], d, m, hits);
-        vline(f, cols[1]);
+        // Draw lyrics and divider first so a pulled-out vinyl floats above both.
         draw_lyrics_canvas(f, cols[2], d, m, hits, true);
+        vline(f, cols[1]);
+        draw_stage(f, cols[0], area, d, m, hits, disc_hit);
     } else {
         draw_lyrics_canvas(f, area, d, m, hits, true);
     }
 }
 
 /// Distraction-free Zen fullscreen darkroom: oversized 3D cover + synced lyrics + thin seekbar.
-fn draw_zen(f: &mut Frame, area: Rect, d: &Deck, m: &Media, hits: &mut Vec<Hit>) {
+fn draw_zen(
+    f: &mut Frame,
+    area: Rect,
+    d: &Deck,
+    m: &Media,
+    hits: &mut Vec<Hit>,
+    disc_hit: &mut sleeve::DiscHit,
+) {
     let sections = Layout::vertical([
         Constraint::Min(8),
         Constraint::Length(2),
@@ -1515,19 +2052,20 @@ fn draw_zen(f: &mut Frame, area: Rect, d: &Deck, m: &Media, hits: &mut Vec<Hit>)
 
     let stage = sections[0];
     if stage.width >= 76 {
-        let left_w = (stage.width * 45 / 100).clamp(32, 58);
+        let left_w = (stage.width * 46 / 100).clamp(34, 60);
         let cols = Layout::horizontal([
             Constraint::Length(left_w),
             Constraint::Length(1),
             Constraint::Min(30),
         ])
         .split(stage);
-        draw_stage(f, cols[0], d, m, hits);
-        vline(f, cols[1]);
         draw_lyrics_canvas(f, cols[2], d, m, hits, false);
+        vline(f, cols[1]);
+        draw_stage(f, cols[0], stage, d, m, hits, disc_hit);
     } else {
-        draw_stage(f, stage, d, m, hits);
+        draw_stage(f, stage, stage, d, m, hits, disc_hit);
     }
+    sleeve::draw_sparkles(f, stage, d.frame, VOID, d.audio_energy());
 
     // Minimal floating seekbar.
     let bar_zone = sections[1];
@@ -1607,78 +2145,117 @@ fn draw_synced_lyrics(f: &mut Frame, area: Rect, d: &Deck, cues: &[Cue], hits: &
     };
     let duration_ms = (d.sound.duration * 1000.).max(0.) as u64;
     let playing = is_now_playing && d.sound.state == State::Playing;
-    let max_text_w = (area.width as usize).saturating_sub(4).max(8);
+    let energy = d.audio_energy();
+    let max_text_w = (area.width as usize).saturating_sub(6).max(8);
 
-    struct RowEntry {
-        cue_idx: Option<usize>,
-        text: String,
+    enum RowKind {
+        Blank,
+        Notice(String),
+        IntroOrbs(Option<u64>),
+        CueLine {
+            ci: usize,
+            text: String,
+            char_offset: usize,
+            total_chars: usize,
+            interlude: bool,
+        },
+        CueProgress {
+            ci: usize,
+            width: usize,
+        },
     }
+
     let mut rows = Vec::new();
     let mut active_row_center: Option<usize> = None;
+    let mut prev_row_center: Option<usize> = None;
 
     if is_now_playing && active_idx.is_none() {
-        let pulse = match (d.frame / 4) % 4 {
-            0 => "●  ·  ·",
-            1 => "·  ●  ·",
-            2 => "·  ·  ●",
-            _ => "·  ●  ·",
-        };
+        let until_first = cues.first().map(|c| c.ms.saturating_sub(pos_ms));
         active_row_center = Some(0);
-        rows.push(RowEntry {
-            cue_idx: None,
-            text: pulse.into(),
-        });
-        rows.push(RowEntry {
-            cue_idx: None,
-            text: String::new(),
-        });
+        rows.push(RowKind::IntroOrbs(until_first));
+        rows.push(RowKind::Blank);
     } else if !is_now_playing {
-        rows.push(RowEntry {
-            cue_idx: None,
-            text: "Press Enter or Space to play and sync".into(),
-        });
-        rows.push(RowEntry {
-            cue_idx: None,
-            text: String::new(),
-        });
+        rows.push(RowKind::Notice(
+            "Press Enter or Space to play and sync".into(),
+        ));
+        rows.push(RowKind::Blank);
     }
 
     for (ci, cue) in cues.iter().enumerate() {
         let is_active = active_idx == Some(ci);
         if area.height >= 14 && is_active && !rows.is_empty() {
-            rows.push(RowEntry {
-                cue_idx: None,
-                text: String::new(),
-            });
+            rows.push(RowKind::Blank);
         }
         let wrapped = wrap_lines(&cue.text, max_text_w);
         let first_row = rows.len();
-        if wrapped.is_empty() || (wrapped.len() == 1 && wrapped[0].is_empty()) {
-            rows.push(RowEntry {
-                cue_idx: Some(ci),
-                text: "· · ·".into(),
+        let is_interlude = wrapped.is_empty() || (wrapped.len() == 1 && wrapped[0].is_empty());
+        let mut widest = 12usize;
+        if is_interlude {
+            rows.push(RowKind::CueLine {
+                ci,
+                text: String::new(),
+                char_offset: 0,
+                total_chars: 0,
+                interlude: true,
             });
         } else {
+            let total_chars: usize = wrapped.iter().map(|l| l.graphemes(true).count()).sum();
+            let mut offset = 0usize;
             for line in wrapped {
-                rows.push(RowEntry {
-                    cue_idx: Some(ci),
+                let gcount = line.graphemes(true).count();
+                widest = widest.max(line.width());
+                rows.push(RowKind::CueLine {
+                    ci,
                     text: line,
+                    char_offset: offset,
+                    total_chars,
+                    interlude: false,
                 });
+                offset += gcount;
             }
+        }
+        if active_idx.is_some_and(|a| ci + 1 == a) {
+            prev_row_center = Some(first_row);
         }
         if is_active {
             active_row_center = Some(first_row);
             if area.height >= 14 {
-                rows.push(RowEntry {
-                    cue_idx: None,
-                    text: String::new(),
-                });
+                if !is_interlude && playing && d.motion {
+                    rows.push(RowKind::CueProgress { ci, width: widest });
+                } else {
+                    rows.push(RowKind::Blank);
+                }
             }
         }
     }
 
     let view_h = area.height as usize;
-    let anchor = active_row_center.unwrap_or(0) as isize + d.lyric_scroll;
+    let since_active_ms = active_idx
+        .and_then(|a| cues.get(a))
+        .map(|c| pos_ms.saturating_sub(c.ms))
+        .unwrap_or(u64::MAX);
+    let active_progress = active_idx
+        .and_then(|a| {
+            let cue = cues.get(a)?;
+            let next_ms = cues
+                .get(a + 1)
+                .map(|c| c.ms)
+                .unwrap_or_else(|| duration_ms.max(cue.ms + 4500));
+            let span = next_ms.saturating_sub(cue.ms).clamp(1100, 14000) as f64;
+            Some((pos_ms.saturating_sub(cue.ms) as f64 / span).clamp(0.0, 1.0))
+        })
+        .unwrap_or(0.0);
+
+    // Gentle 1-row arrival glide during the first 110ms when stepping across cues.
+    let mut target_anchor = active_row_center.unwrap_or(0);
+    if d.motion && playing && d.lyric_scroll == 0 && since_active_ms < 110 {
+        if let Some(prev) = prev_row_center {
+            if target_anchor > prev + 1 {
+                target_anchor -= 1;
+            }
+        }
+    }
+    let anchor = target_anchor as isize + d.lyric_scroll;
     let center_row = anchor.clamp(0, rows.len().saturating_sub(1) as isize) as usize;
     let start = center_row
         .saturating_sub(view_h / 2)
@@ -1688,58 +2265,123 @@ fn draw_synced_lyrics(f: &mut Frame, area: Rect, d: &Deck, cues: &[Cue], hits: &
         let Some(entry) = rows.get(start + vy) else {
             break;
         };
-        let Some(ci) = entry.cue_idx else {
-            if !entry.text.is_empty() {
-                let style = if is_now_playing { bold(WHITE) } else { fg(ASH) };
+        match entry {
+            RowKind::Blank => (),
+            RowKind::Notice(msg) => {
                 f.render_widget(
-                    Paragraph::new(Line::styled(&entry.text, style)).alignment(Alignment::Center),
+                    Paragraph::new(Line::styled(msg.as_str(), fg(ASH)))
+                        .alignment(Alignment::Center),
                     rect,
                 );
             }
-            continue;
-        };
+            RowKind::IntroOrbs(until) => {
+                let orbs = interlude_orb_spans(d.frame, *until, energy, d.motion && playing);
+                f.render_widget(
+                    Paragraph::new(Line::from(orbs)).alignment(Alignment::Center),
+                    rect,
+                );
+            }
+            RowKind::CueProgress { ci, width } => {
+                let cue = &cues[*ci];
+                let next_ms = cues
+                    .get(ci + 1)
+                    .map(|c| c.ms)
+                    .unwrap_or_else(|| duration_ms.max(cue.ms + 4500));
+                let bar = lyric_cue_hairline(*width, pos_ms, cue.ms, next_ms, energy);
+                f.render_widget(Paragraph::new(bar).alignment(Alignment::Center), rect);
+            }
+            RowKind::CueLine {
+                ci,
+                text,
+                char_offset,
+                total_chars,
+                interlude,
+            } => {
+                let ci = *ci;
+                let cue = &cues[ci];
+                push_hit(hits, rect, Action::SeekLyric(cue.ms));
 
-        let cue = &cues[ci];
-        push_hit(hits, rect, Action::SeekLyric(cue.ms));
-
-        if active_idx == Some(ci) {
-            let next_ms = cues
-                .get(ci + 1)
-                .map(|c| c.ms)
-                .unwrap_or_else(|| duration_ms.max(cue.ms + 4500));
-            let spans = active_lyric_spans(
-                &entry.text,
-                pos_ms,
-                cue.ms,
-                next_ms,
-                d.frame,
-                d.motion,
-                playing,
-            );
-            f.render_widget(
-                Paragraph::new(Line::from(spans)).alignment(Alignment::Center),
-                rect,
-            );
-        } else {
-            let color = if !is_now_playing {
-                SILVER
-            } else if let Some(a) = active_idx {
-                match a.abs_diff(ci) {
-                    1 => Color::Rgb(148, 148, 148),
-                    2 => Color::Rgb(92, 92, 92),
-                    _ => Color::Rgb(54, 54, 54),
+                if active_idx == Some(ci) {
+                    let next_ms = cues
+                        .get(ci + 1)
+                        .map(|c| c.ms)
+                        .unwrap_or_else(|| duration_ms.max(cue.ms + 4500));
+                    if *interlude {
+                        let until = Some(next_ms.saturating_sub(pos_ms));
+                        let orbs = interlude_orb_spans(d.frame, until, energy, d.motion && playing);
+                        f.render_widget(
+                            Paragraph::new(Line::from(orbs)).alignment(Alignment::Center),
+                            rect,
+                        );
+                    } else {
+                        let mut spans = Vec::new();
+                        let flank = playing && d.motion && text.width() + 6 <= rect.width as usize;
+                        let dot_lum = (84.0 + energy * 124.0).min(220.0).round() as u8;
+                        let dot_style = fg(Color::Rgb(dot_lum, dot_lum, dot_lum));
+                        if flank {
+                            spans.push(Span::styled("·  ", dot_style));
+                        }
+                        spans.extend(active_lyric_spans(
+                            text,
+                            *char_offset,
+                            *total_chars,
+                            pos_ms,
+                            cue.ms,
+                            next_ms,
+                            energy,
+                            d.motion,
+                            playing,
+                        ));
+                        if flank {
+                            spans.push(Span::styled("  ·", dot_style));
+                        }
+                        f.render_widget(
+                            Paragraph::new(Line::from(spans)).alignment(Alignment::Center),
+                            rect,
+                        );
+                    }
+                } else {
+                    let color = if !is_now_playing {
+                        SILVER
+                    } else if let Some(a) = active_idx {
+                        if ci + 1 == a && d.motion && playing && since_active_ms < 700 {
+                            // Smooth outgoing line fade dissolve (218 -> 126).
+                            let t = (since_active_ms as f64 / 700.0).clamp(0.0, 1.0);
+                            let ease = t * t * (3.0 - 2.0 * t);
+                            let lum = (218.0 - ease * 92.0).round() as u8;
+                            Color::Rgb(lum, lum, lum)
+                        } else if ci == a + 1 && d.motion && playing && active_progress > 0.78 {
+                            // Gentle anticipation brighten right before next vocal enters.
+                            let t = ((active_progress - 0.78) / 0.22).clamp(0.0, 1.0);
+                            let lum = (138.0 + t * 48.0).round() as u8;
+                            Color::Rgb(lum, lum, lum)
+                        } else {
+                            match a.abs_diff(ci) {
+                                1 if ci < a => Color::Rgb(126, 126, 126),
+                                1 => Color::Rgb(142, 142, 142),
+                                2 => Color::Rgb(88, 88, 88),
+                                3 => Color::Rgb(58, 58, 58),
+                                _ => Color::Rgb(42, 42, 42),
+                            }
+                        }
+                    } else {
+                        match ci {
+                            0 => Color::Rgb(176, 176, 176),
+                            1 => Color::Rgb(114, 114, 114),
+                            _ => Color::Rgb(62, 62, 62),
+                        }
+                    };
+                    let shown = if *interlude {
+                        "· · ·"
+                    } else {
+                        text.as_str()
+                    };
+                    f.render_widget(
+                        Paragraph::new(Line::styled(shown, fg(color))).alignment(Alignment::Center),
+                        rect,
+                    );
                 }
-            } else {
-                match ci {
-                    0 => Color::Rgb(172, 172, 172),
-                    1 => Color::Rgb(112, 112, 112),
-                    _ => Color::Rgb(64, 64, 64),
-                }
-            };
-            f.render_widget(
-                Paragraph::new(Line::styled(&entry.text, fg(color))).alignment(Alignment::Center),
-                rect,
-            );
+            }
         }
     }
 }
@@ -1997,14 +2639,17 @@ fn draw_help(f: &mut Frame, area: Rect, hits: &mut Vec<Hit>) {
         ),
         (
             "Z   V",
-            "Fullscreen Zen mode · cycle ASCII / Braille / Turntable",
+            "Fullscreen Zen · cycle HD / Braille / ASCII / Cassette / Turntable",
         ),
         ("Space  N / P", "Play / pause · next / previous track"),
         (
             "S   O   U",
             "Shuffle · Repeat (Off / Queue / Track) · Radio autoplay",
         ),
-        ("H   A / D", "Like / unlike track · add / remove from queue"),
+        (
+            "H  A / D / C",
+            "Like · add / remove / clear queue (D dismisses radio)",
+        ),
         (
             "Y  [ / ]  \\",
             "Lyrics · adjust sync ±0.25s · reset offset · Home snap",
@@ -2014,7 +2659,7 @@ fn draw_help(f: &mut Frame, area: Rect, hits: &mut Vec<Hit>) {
         ("M   Ctrl-L", "Toggle motion · sign out"),
         (
             "Mouse",
-            "Click tabs, search, covers, tracks, controls, or lyrics",
+            "Click vinyl +10s (right -10s) · drag to pull out or spin-scrub",
         ),
         ("?   Esc   Q", "Close help · go back · quit"),
     ];
@@ -2070,6 +2715,8 @@ fn draw_footer(f: &mut Frame, area: Rect, d: &Deck) {
         "Click line to seek  ·  [ / ] sync offset  ·  Z zen  ·  Esc close"
     } else if d.page == Page::Albums {
         "Left/Right browse  ·  Enter open  ·  V art  ·  / search"
+    } else if d.page == Page::Queue {
+        "Enter play  ·  A queue  ·  D dismiss  ·  C clear  ·  R refresh radio  ·  U autoplay"
     } else if d.page == Page::Playlists {
         "Up/Down select  ·  Enter open  ·  / search  ·  ? help"
     } else if matches!(d.page, Page::Release | Page::Playlist) {
@@ -2094,8 +2741,15 @@ fn draw_footer(f: &mut Frame, area: Rect, d: &Deck) {
     }
 }
 
-pub fn draw(f: &mut Frame, d: &Deck, m: &Media, hits: &mut Vec<Hit>) {
+pub fn draw(
+    f: &mut Frame,
+    d: &Deck,
+    m: &Media,
+    hits: &mut Vec<Hit>,
+    disc_hit: &mut sleeve::DiscHit,
+) {
     hits.clear();
+    *disc_hit = sleeve::DiscHit::default();
     let a = f.area();
     f.render_widget(Block::default().style(fg(INK).bg(VOID)), a);
 
@@ -2109,7 +2763,7 @@ pub fn draw(f: &mut Frame, d: &Deck, m: &Media, hits: &mut Vec<Hit>) {
     }
 
     if d.live && d.zen && !d.help {
-        draw_zen(f, a, d, m, hits);
+        draw_zen(f, a, d, m, hits, disc_hit);
         return;
     }
 
@@ -2150,29 +2804,34 @@ pub fn draw(f: &mut Frame, d: &Deck, m: &Media, hits: &mut Vec<Hit>) {
     } else if d.help {
         draw_help(f, parts[2], hits);
     } else if d.lyrics_open {
-        draw_lyrics(f, parts[2], d, m, hits);
+        draw_lyrics(f, parts[2], d, m, hits, disc_hit);
     } else if d.page == Page::Albums {
         draw_albums_shelf(f, parts[2], d, m, hits);
     } else if parts[2].width >= 78 {
-        let stage_w = (parts[2].width * 40 / 100).clamp(30, 48);
+        let stage_w = (parts[2].width * 44 / 100).clamp(32, 56);
         let cols = Layout::horizontal([
-            Constraint::Min(36),
+            Constraint::Min(34),
             Constraint::Length(1),
             Constraint::Length(stage_w),
         ])
         .split(parts[2]);
         if d.page == Page::Playlists {
             draw_playlists(f, cols[0], d, hits);
+        } else if d.page == Page::Queue {
+            draw_queue(f, cols[0], d, hits);
         } else {
             draw_track_list(f, cols[0], d, hits);
         }
         vline(f, cols[1]);
-        draw_stage(f, cols[2], d, m, hits);
+        draw_stage(f, cols[2], parts[2], d, m, hits, disc_hit);
     } else if d.page == Page::Playlists {
         draw_playlists(f, parts[2], d, hits);
+    } else if d.page == Page::Queue {
+        draw_queue(f, parts[2], d, hits);
     } else {
         draw_track_list(f, parts[2], d, hits);
     }
+    sleeve::draw_sparkles(f, parts[2], d.frame, VOID, d.audio_energy());
 
     if transport_h > 0 {
         draw_transport(f, parts[3], d, hits);
@@ -2210,8 +2869,11 @@ mod tests {
 
     fn render_buf(w: u16, h: u16, d: &Deck, m: &Media) -> (ratatui::buffer::Buffer, Vec<Hit>) {
         let mut hits = Vec::new();
+        let mut disc = sleeve::DiscHit::default();
         let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
-        terminal.draw(|f| draw(f, d, m, &mut hits)).unwrap();
+        terminal
+            .draw(|f| draw(f, d, m, &mut hits, &mut disc))
+            .unwrap();
         (terminal.backend().buffer().clone(), hits)
     }
 
@@ -2231,7 +2893,7 @@ mod tests {
 
     #[test]
     fn gate_is_strictly_monochrome_and_renders_3d_logo() {
-        let mut d = Deck::new();
+        let mut d = Deck::new_for_test();
         d.busy = false;
         let m = Media::new();
         let (buf, _) = render_buf(100, 30, &d, &m);
@@ -2242,7 +2904,7 @@ mod tests {
 
     #[test]
     fn synced_lyrics_emit_seek_hits_and_plain_lyrics_never_fake_timing() {
-        let mut d = Deck::new();
+        let mut d = Deck::new_for_test();
         d.live = true;
         d.busy = false;
         d.lyrics_open = true;
@@ -2303,7 +2965,7 @@ mod tests {
 
     #[test]
     fn albums_playlists_and_zen_render_cleanly_at_all_sizes() {
-        let mut d = Deck::new();
+        let mut d = Deck::new_for_test();
         d.live = true;
         d.busy = false;
         d.page = Page::Albums;
@@ -2400,7 +3062,7 @@ mod tests {
         m.seed_cover("https://lh3.googleusercontent.com/c1", synth_cover(1));
         m.seed_cover("https://lh3.googleusercontent.com/c2", synth_cover(2));
 
-        let mut d_lib = Deck::new();
+        let mut d_lib = Deck::new_for_test();
         d_lib.live = true;
         d_lib.busy = false;
         d_lib.frame = 34;
@@ -2472,16 +3134,54 @@ mod tests {
             ]),
         );
 
-        let (b1, _) = render_buf(112, 30, &d_lib, &m);
+        let mut hit1 = sleeve::DiscHit::default();
+        let mut t1 = Terminal::new(TestBackend::new(118, 30)).unwrap();
+        t1.draw(|f| draw(f, &d_lib, &m, &mut Vec::new(), &mut hit1))
+            .unwrap();
+        let b1 = t1.backend().buffer().clone();
         assert_pure_monochrome(&b1);
+        assert!(hit1.pullable && !hit1.bounds.is_empty());
+
+        // Pulled-out floating 3D vinyl mid-drag across canvas + rotary scrub HUD
+        let px = hit1.bounds.x + hit1.bounds.width / 2;
+        let py = hit1.bounds.y + hit1.bounds.height / 2;
+        assert!(d_lib.disc_down(px, py, false, hit1));
+        assert!(d_lib.disc_drag(px.saturating_sub(26), py.saturating_sub(2)));
+        assert!(d_lib.disc_drag(px.saturating_sub(24), py + 3));
+        let (b_pull, _) = render_buf(118, 30, &d_lib, &m);
+        assert_pure_monochrome(&b_pull);
+        assert!(d_lib.disc_up());
+
+        // 3D Cassette deck mode
+        d_lib.reset_vinyl_for_test();
+        d_lib.art_mode = ArtMode::Cassette;
+        d_lib.sound.elapsed = 172.0;
+        let mut hit_cass = sleeve::DiscHit::default();
+        let mut tc = Terminal::new(TestBackend::new(118, 30)).unwrap();
+        tc.draw(|f| draw(f, &d_lib, &m, &mut Vec::new(), &mut hit_cass))
+            .unwrap();
+        let b_cass = tc.backend().buffer().clone();
+        assert_pure_monochrome(&b_cass);
+        assert!(!hit_cass.pullable && hit_cass.cx2.is_some());
+
+        // 3D Turntable mode
+        d_lib.art_mode = ArtMode::Turntable;
+        let (b_tt, _) = render_buf(118, 30, &d_lib, &m);
+        assert_pure_monochrome(&b_tt);
+
+        // High-res HD Mono + Fullscreen Zen mode with liquid synced lyrics
+        d_lib.sound.elapsed = 74.2;
+        d_lib.zen = true;
+        d_lib.art_mode = ArtMode::Hd;
+        let (b_zen_hd, _) = render_buf(118, 30, &d_lib, &m);
+        assert_pure_monochrome(&b_zen_hd);
 
         // High-res Braille + Fullscreen Zen mode
-        d_lib.zen = true;
         d_lib.art_mode = ArtMode::Braille;
-        let (b2, _) = render_buf(112, 30, &d_lib, &m);
+        let (b2, _) = render_buf(118, 30, &d_lib, &m);
         assert_pure_monochrome(&b2);
 
-        // Playlists view
+        // Playlists view + ASCII HD
         d_lib.zen = false;
         d_lib.art_mode = ArtMode::Ascii;
         d_lib.page = Page::Playlists;
@@ -2505,7 +3205,7 @@ mod tests {
                 cover: Some("https://lh3.googleusercontent.com/c2".into()),
             },
         ];
-        let (b3, _) = render_buf(112, 30, &d_lib, &m);
+        let (b3, _) = render_buf(118, 30, &d_lib, &m);
         assert_pure_monochrome(&b3);
     }
 }
