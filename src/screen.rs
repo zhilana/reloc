@@ -2983,6 +2983,55 @@ mod tests {
         }
     }
 
+    fn assert_monochrome_outside(buf: &ratatui::buffer::Buffer, allowed: Rect) {
+        let area = buf.area;
+        for y in area.y..area.bottom() {
+            for x in area.x..area.right() {
+                let cell = &buf[(x, y)];
+                // Keep EVERY background pixel pure neutral black/gray (no blue/colored background).
+                if let Color::Rgb(r, g, b) = cell.bg {
+                    assert_eq!(
+                        (r, g),
+                        (g, b),
+                        "non-neutral background at ({x},{y}): RGB({r},{g},{b}) '{}'",
+                        cell.symbol()
+                    );
+                }
+                let inside =
+                    x >= allowed.x && x < allowed.right() && y >= allowed.y && y < allowed.bottom();
+                if inside {
+                    continue;
+                }
+                if let Color::Rgb(r, g, b) = cell.fg {
+                    assert_eq!(
+                        (r, g),
+                        (g, b),
+                        "non-monochrome pixel outside Coding pane at ({x},{y}): RGB({r},{g},{b}) '{}'",
+                        cell.symbol()
+                    );
+                }
+            }
+        }
+    }
+
+    fn assert_has_syntax_color(buf: &ratatui::buffer::Buffer, pane: Rect) {
+        let mut colored = 0usize;
+        for y in pane.y..pane.bottom() {
+            for x in pane.x..pane.right() {
+                let cell = &buf[(x, y)];
+                if let Color::Rgb(r, g, b) = cell.fg {
+                    if r != g || g != b {
+                        colored += 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            colored >= 10,
+            "expected Prettier syntax colors inside Coding pane, found only {colored} colored cells"
+        );
+    }
+
     fn text_of(buf: &ratatui::buffer::Buffer) -> String {
         buf.content.iter().map(|c| c.symbol()).collect()
     }
@@ -3306,7 +3355,7 @@ mod tests {
     }
 
     #[test]
-    fn coding_and_word_lyric_modes_stay_monochrome_and_type_from_zero() {
+    fn coding_mode_prettier_colors_no_spoilers_output_and_monochrome_shell() {
         let mut d = Deck::new_for_test();
         d.live = true;
         d.busy = false;
@@ -3324,6 +3373,10 @@ mod tests {
         d.sound.state = State::Playing;
         d.sound.duration = 180.0;
         d.status.clear();
+
+        // Exact Coding canvas bounds inside 122x28 split Lyrics layout:
+        // header(1) + search(2) = y=3; side=48 + divider(1) = x=49; inner(+2,+1,-4,-1); canvas(+0,+2,-0,-2).
+        let coding_pane = Rect::new(51, 6, 69, 18);
 
         let mut m = Media::new();
         m.seed_sheet(
@@ -3356,7 +3409,7 @@ mod tests {
             ]),
         );
 
-        // 1. Original mode
+        // 1. Original mode — strictly pure monochrome everywhere
         d.lyric_mode = LyricMode::Original;
         d.sound.elapsed = 74.8;
         let (b_orig, h_orig) = render_buf(122, 28, &d, &m);
@@ -3367,50 +3420,115 @@ mod tests {
                 .any(|h| h.action == Action::SetLyricMode(LyricMode::Coding))
         );
 
-        // 2. Coding · Rust mid-typing from 0 (at 72.0 -> 73.9s, ~35% into cue 2)
+        // 2a. Coding · Rust intro before vocals (elapsed < 60.0) — completely blank, zero spoilers
         d.lyric_mode = LyricMode::Coding;
         d.code_lang = CodeLang::Rust;
+        d.sound.elapsed = 10.0;
+        let (b_intro, _) = render_buf(122, 28, &d, &m);
+        assert_monochrome_outside(&b_intro, coding_pane);
+        assert_has_syntax_color(&b_intro, coding_pane);
+        let intro_txt = text_of(&b_intro);
+        assert!(intro_txt.contains("READY"));
+        assert!(intro_txt.contains("fn midnight_groove"));
+        assert!(
+            intro_txt.contains(" 1 │") && intro_txt.contains(" 2 │") && intro_txt.contains(" 3 │")
+        );
+        assert!(!intro_txt.contains("Shadows drift"));
+        assert!(!intro_txt.contains("Needle drops"));
+        assert!(!intro_txt.contains("OUTPUT"));
+
+        // 2b. Coding · Rust mid-typing from 0 (at 72.0 -> 73.9s into cue 2)
         d.sound.elapsed = 73.9;
         let (b_rs_mid, h_rs) = render_buf(122, 28, &d, &m);
-        assert_pure_monochrome(&b_rs_mid);
+        assert_monochrome_outside(&b_rs_mid, coding_pane);
+        assert_has_syntax_color(&b_rs_mid, coding_pane);
         let rs_txt = text_of(&b_rs_mid);
         assert!(rs_txt.contains("midnight_groove.rs"));
         assert!(rs_txt.contains("INSERT"));
         assert!(rs_txt.contains("fn midnight_groove"));
-        assert!(!rs_txt.contains("through the night")); // still typing from 0!
+        assert!(rs_txt.contains("Shadows drift"));
+        assert!(rs_txt.contains("Needle drops"));
+        assert!(rs_txt.contains("OUTPUT") && rs_txt.contains("stdout"));
+        assert!(rs_txt.contains("cargo run -q -- midnight_groove.rs"));
+        assert!(!rs_txt.contains("through the night")); // still typing active line from 0!
+        assert!(!rs_txt.contains("Wait for the chorus")); // zero upcoming cue spoilers!
+        assert!(!rs_txt.contains("Stillness remains"));
         assert!(h_rs.iter().any(|h| h.action == Action::SeekLyric(72000)));
         assert!(
             h_rs.iter()
                 .any(|h| h.action == Action::SetCodeLang(CodeLang::Python))
         );
 
-        // Coding · Rust at cue start (elapsed == 72.0s) starts at 0 chars typed!
+        // Pausing mid-line must NOT spoil the untyped second half of the active cue
+        d.sound.state = State::Paused;
+        let (b_rs_paused, _) = render_buf(122, 28, &d, &m);
+        assert_monochrome_outside(&b_rs_paused, coding_pane);
+        let paused_txt = text_of(&b_rs_paused);
+        assert!(paused_txt.contains("PAUSED"));
+        assert!(!paused_txt.contains("through the night"));
+        assert!(!paused_txt.contains("Wait for the chorus"));
+        d.sound.state = State::Playing;
+
+        // Coding · Rust at cue start (elapsed == 72.0s) starts at 0 chars typed
         d.sound.elapsed = 72.0;
         let (b_rs_zero, _) = render_buf(122, 28, &d, &m);
-        assert_pure_monochrome(&b_rs_zero);
+        assert_monochrome_outside(&b_rs_zero, coding_pane);
         let zero_txt = text_of(&b_rs_zero);
         assert!(!zero_txt.contains("Every quiet note"));
+        assert!(!zero_txt.contains("Wait for the chorus"));
 
-        // 3. Coding · Python
+        // 2c. Coding · Rust end-of-song (final cue at 90s finished typing by 94.5s)
+        d.sound.elapsed = 94.5;
+        let (b_rs_done, _) = render_buf(122, 28, &d, &m);
+        assert_monochrome_outside(&b_rs_done, coding_pane);
+        assert_has_syntax_color(&b_rs_done, coding_pane);
+        let done_rs = text_of(&b_rs_done);
+        assert!(done_rs.contains("DONE"));
+        assert!(done_rs.contains(" 9 │ }"));
+        assert!(done_rs.contains("OUTPUT") && done_rs.contains("0 errors"));
+        assert!(done_rs.contains("Finished") && done_rs.contains("5 lines"));
+        assert!(done_rs.contains("exit code 0 (3:00)"));
+
+        // 3. Coding · Python (mid-typing + end-of-song invocation)
         d.code_lang = CodeLang::Python;
         d.sound.elapsed = 74.9;
         let (b_py, _) = render_buf(122, 28, &d, &m);
-        assert_pure_monochrome(&b_py);
+        assert_monochrome_outside(&b_py, coding_pane);
+        assert_has_syntax_color(&b_py, coding_pane);
         let py_txt = text_of(&b_py);
         assert!(py_txt.contains("midnight_groove.py") && py_txt.contains("def midnight_groove"));
+        assert!(py_txt.contains("python3 midnight_groove.py"));
+        assert!(!py_txt.contains("Wait for the chorus"));
 
-        // 4. Coding · JavaScript
+        d.sound.elapsed = 94.5;
+        let (b_py_done, _) = render_buf(122, 28, &d, &m);
+        assert_monochrome_outside(&b_py_done, coding_pane);
+        let py_done = text_of(&b_py_done);
+        assert!(py_done.contains("DONE") && py_done.contains("midnight_groove(\"live\")"));
+        assert!(py_done.contains("exit code 0"));
+
+        // 4. Coding · JavaScript (mid-typing + end-of-song closing brace)
         d.code_lang = CodeLang::JavaScript;
         d.sound.elapsed = 75.4;
         let (b_js, _) = render_buf(122, 28, &d, &m);
-        assert_pure_monochrome(&b_js);
+        assert_monochrome_outside(&b_js, coding_pane);
+        assert_has_syntax_color(&b_js, coding_pane);
         let js_txt = text_of(&b_js);
         assert!(
             js_txt.contains("midnight_groove.js")
                 && js_txt.contains("async function midnightGroove")
         );
+        assert!(js_txt.contains("node midnight_groove.js"));
+        assert!(!js_txt.contains("Wait for the chorus"));
 
-        // Coding · Plain lyrics must stay honest READONLY with zero seek hits
+        d.sound.elapsed = 94.5;
+        let (b_js_done, _) = render_buf(122, 28, &d, &m);
+        assert_monochrome_outside(&b_js_done, coding_pane);
+        let js_done = text_of(&b_js_done);
+        assert!(js_done.contains("DONE") && js_done.contains(" 9 │ }"));
+        assert!(js_done.contains("exit code 0"));
+
+        // Coding · Plain lyrics must stay honest READONLY with zero seek hits & monochrome shell
         let mut mp = Media::new();
         mp.seed_sheet(
             &d,
@@ -3420,7 +3538,8 @@ mod tests {
             ]),
         );
         let (b_plain, h_plain) = render_buf(122, 28, &d, &mp);
-        assert_pure_monochrome(&b_plain);
+        assert_monochrome_outside(&b_plain, coding_pane);
+        assert_has_syntax_color(&b_plain, coding_pane);
         assert!(text_of(&b_plain).contains("READONLY"));
         assert!(
             !h_plain
@@ -3428,7 +3547,11 @@ mod tests {
                 .any(|h| matches!(h.action, Action::SeekLyric(_)))
         );
 
-        // 5. Word ("per-kata") mode — mid-cue spotlighting "echoes"
+        // Narrow Coding check: shell stays monochrome
+        let (b_narrow_code, _) = render_buf(62, 20, &d, &m);
+        assert_monochrome_outside(&b_narrow_code, Rect::new(2, 6, 58, 10));
+
+        // 5. Word ("per-kata") mode — strictly pure monochrome everywhere
         d.lyric_mode = LyricMode::Word;
         d.sound.elapsed = 75.2;
         let (b_word, h_word) = render_buf(122, 28, &d, &m);
@@ -3437,7 +3560,7 @@ mod tests {
         assert!(word_txt.contains("echoes"));
         assert!(h_word.iter().any(|h| h.action == Action::SeekLyric(72000)));
 
-        // Narrow terminal fallback check
+        // Narrow Word terminal fallback check — strictly pure monochrome
         let (b_narrow, _) = render_buf(62, 20, &d, &m);
         assert_pure_monochrome(&b_narrow);
     }

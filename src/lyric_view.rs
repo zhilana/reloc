@@ -1,9 +1,11 @@
 //! Alternate visual lyric renderers:
-//! - **Coding** mode: authentic pure-monochrome IDE typewriter buffer in Rust, Python, or JS.
-//! - **Word** mode: syllable/length-weighted word-by-word spotlight with crisp 3-row block font.
+//! - **Coding** mode: Prettier / One Dark Pro syntax-highlighted IDE typewriter buffer in Rust,
+//!   Python, or JS with line numbers, zero upcoming lyric spoilers, and a live/end-of-song OUTPUT
+//!   terminal drawer. (Strictly the ONLY colored region inside Reloc's monochrome shell.)
+//! - **Word** mode: pure-monochrome syllable/length-weighted word-by-word spotlight with crisp
+//!   3-row block font.
 //!
-//! Strictly adheres to Reloc's pure grayscale palette (`Color::Rgb(v, v, v)`) and honest timing
-//! rules (plain lyrics never fabricate timestamps or typewriter progress).
+//! Plain lyrics (`Lyrics::Plain`) stay honest read-only and never fabricate timestamps or typing.
 
 use crate::{
     audio::State,
@@ -22,23 +24,53 @@ use ratatui::{
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
+// Pure monochrome constants shared with Word ("per-kata") mode.
 const VOID: Color = Color::Rgb(6, 6, 6);
-const SURFACE: Color = Color::Rgb(12, 12, 12);
-const ACTIVE_ROW_BG: Color = Color::Rgb(18, 18, 18);
-const WELL: Color = Color::Rgb(26, 26, 26);
-const FLASH_BG: Color = Color::Rgb(46, 46, 46);
-const GUTTER_RULE: Color = Color::Rgb(34, 34, 34);
 const ASH: Color = Color::Rgb(78, 78, 78);
-const DIM: Color = Color::Rgb(132, 132, 132);
-const SILVER: Color = Color::Rgb(192, 192, 192);
 const WHITE: Color = Color::Rgb(255, 255, 255);
+
+// Pure neutral darkroom surfaces (r == g == b) so ONLY code text carries Prettier syntax color.
+// `Rgb(7, 7, 7)` blends seamlessly with `VOID` (`Rgb(6, 6, 6)`) while keeping background sparkles
+// out of typed code lines with zero blue/navy tint.
+const CODE_BG: Color = Color::Rgb(7, 7, 7);
+const CODE_ACTIVE_BG: Color = Color::Rgb(16, 16, 16);
+const CODE_FLASH_BG: Color = Color::Rgb(32, 32, 32);
+const CODE_STATUS_BG: Color = Color::Rgb(12, 12, 12);
+const CODE_OUT_HEAD_BG: Color = Color::Rgb(15, 15, 15);
+const CODE_OUTPUT_BG: Color = Color::Rgb(9, 9, 9);
+const CODE_RULE: Color = Color::Rgb(34, 34, 34);
+const CODE_GUTTER_ACTIVE: Color = Color::Rgb(118, 118, 118);
+const CODE_GUTTER_NUM: Color = Color::Rgb(86, 86, 86);
+const CODE_TILDE: Color = Color::Rgb(38, 38, 38);
+const CODE_FG: Color = Color::Rgb(220, 220, 220);
+const CODE_BADGE_BG: Color = Color::Rgb(24, 24, 24);
+
+const SYN_PURPLE: Color = Color::Rgb(198, 120, 221);
+const SYN_BLUE: Color = Color::Rgb(97, 175, 239);
+const SYN_CYAN: Color = Color::Rgb(86, 182, 194);
+const SYN_CORAL: Color = Color::Rgb(224, 108, 117);
+const SYN_GOLD: Color = Color::Rgb(229, 192, 123);
+const SYN_ORANGE: Color = Color::Rgb(209, 154, 102);
+const SYN_GREEN: Color = Color::Rgb(158, 218, 134);
+const SYN_GREEN_SOFT: Color = Color::Rgb(122, 172, 108);
+const SYN_SLATE: Color = Color::Rgb(118, 126, 142);
+const SYN_COMMENT: Color = Color::Rgb(102, 112, 128);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tok {
     Kw,
-    Ident,
+    Fn,
+    Macro,
+    Var,
+    Special,
     Type,
+    Op,
     Punct,
+    Br0,
+    Br1,
+    Br2,
+    Quote,
+    Escape,
     Str,
     Comment,
     Plain,
@@ -49,75 +81,84 @@ enum RowTone {
     Header,
     Past,
     Active,
-    Upcoming,
     PlainDoc,
 }
 
+fn dim_rgb(c: Color, factor: f32) -> Color {
+    match c {
+        Color::Rgb(r, g, b) => Color::Rgb(
+            (r as f32 * factor).round().clamp(0.0, 255.0) as u8,
+            (g as f32 * factor).round().clamp(0.0, 255.0) as u8,
+            (b as f32 * factor).round().clamp(0.0, 255.0) as u8,
+        ),
+        other => other,
+    }
+}
+
+fn bracket_tok(depth: usize) -> Tok {
+    match depth % 3 {
+        0 => Tok::Br0,
+        1 => Tok::Br1,
+        _ => Tok::Br2,
+    }
+}
+
 fn tok_style(tok: Tok, tone: RowTone, bg: Color, flash: bool) -> Style {
-    let base_bg = if flash { FLASH_BG } else { bg };
-    let st = match tone {
-        RowTone::Active => match tok {
-            Tok::Kw => Style::default()
-                .fg(Color::Rgb(188, 188, 188))
-                .add_modifier(Modifier::BOLD),
-            Tok::Ident => Style::default().fg(Color::Rgb(212, 212, 212)),
-            Tok::Type => Style::default()
-                .fg(Color::Rgb(158, 158, 158))
-                .add_modifier(Modifier::ITALIC),
-            Tok::Punct => Style::default().fg(Color::Rgb(120, 120, 120)),
-            Tok::Str => Style::default().fg(WHITE).add_modifier(Modifier::BOLD),
-            Tok::Comment => Style::default()
-                .fg(Color::Rgb(132, 132, 132))
-                .add_modifier(Modifier::ITALIC),
-            Tok::Plain => Style::default().fg(Color::Rgb(220, 220, 220)),
+    let base_bg = if flash { CODE_FLASH_BG } else { bg };
+    let (fg, modifier) = match tok {
+        Tok::Kw => (SYN_PURPLE, Modifier::BOLD),
+        Tok::Fn => (SYN_BLUE, Modifier::empty()),
+        Tok::Macro => (SYN_CYAN, Modifier::empty()),
+        Tok::Var => (SYN_CORAL, Modifier::empty()),
+        Tok::Special => (SYN_ORANGE, Modifier::empty()),
+        Tok::Type => (SYN_GOLD, Modifier::ITALIC),
+        Tok::Op => (SYN_CYAN, Modifier::empty()),
+        Tok::Punct => (SYN_SLATE, Modifier::empty()),
+        Tok::Br0 => (SYN_GOLD, Modifier::empty()),
+        Tok::Br1 => (SYN_PURPLE, Modifier::empty()),
+        Tok::Br2 => (SYN_CYAN, Modifier::empty()),
+        Tok::Quote => (SYN_ORANGE, Modifier::empty()),
+        Tok::Escape => (SYN_CYAN, Modifier::empty()),
+        Tok::Str => match tone {
+            RowTone::Active => (SYN_GREEN, Modifier::BOLD),
+            RowTone::PlainDoc => (Color::Rgb(144, 202, 124), Modifier::empty()),
+            RowTone::Past => (SYN_GREEN_SOFT, Modifier::empty()),
+            RowTone::Header => (SYN_GREEN_SOFT, Modifier::empty()),
         },
-        RowTone::Past | RowTone::PlainDoc => match tok {
-            Tok::Kw => Style::default()
-                .fg(Color::Rgb(126, 126, 126))
-                .add_modifier(Modifier::BOLD),
-            Tok::Ident => Style::default().fg(Color::Rgb(144, 144, 144)),
-            Tok::Type => Style::default()
-                .fg(Color::Rgb(110, 110, 110))
-                .add_modifier(Modifier::ITALIC),
-            Tok::Punct => Style::default().fg(Color::Rgb(78, 78, 78)),
-            Tok::Str => Style::default().fg(if tone == RowTone::PlainDoc {
-                Color::Rgb(210, 210, 210)
-            } else {
-                Color::Rgb(178, 178, 178)
-            }),
-            Tok::Comment => Style::default()
-                .fg(Color::Rgb(82, 82, 82))
-                .add_modifier(Modifier::ITALIC),
-            Tok::Plain => Style::default().fg(Color::Rgb(150, 150, 150)),
-        },
-        RowTone::Header => match tok {
-            Tok::Kw => Style::default()
-                .fg(Color::Rgb(112, 112, 112))
-                .add_modifier(Modifier::BOLD),
-            Tok::Ident => Style::default().fg(Color::Rgb(140, 140, 140)),
-            Tok::Type => Style::default()
-                .fg(Color::Rgb(98, 98, 98))
-                .add_modifier(Modifier::ITALIC),
-            Tok::Punct => Style::default().fg(Color::Rgb(70, 70, 70)),
-            Tok::Str => Style::default().fg(Color::Rgb(150, 150, 150)),
-            Tok::Comment => Style::default()
-                .fg(Color::Rgb(92, 92, 92))
-                .add_modifier(Modifier::ITALIC),
-            Tok::Plain => Style::default().fg(Color::Rgb(110, 110, 110)),
-        },
-        RowTone::Upcoming => match tok {
-            Tok::Kw => Style::default().fg(Color::Rgb(54, 54, 54)),
-            Tok::Ident => Style::default().fg(Color::Rgb(58, 58, 58)),
-            Tok::Type => Style::default().fg(Color::Rgb(48, 48, 48)),
-            Tok::Punct => Style::default().fg(Color::Rgb(40, 40, 40)),
-            Tok::Str => Style::default().fg(Color::Rgb(66, 66, 66)),
-            Tok::Comment => Style::default()
-                .fg(Color::Rgb(46, 46, 46))
-                .add_modifier(Modifier::ITALIC),
-            Tok::Plain => Style::default().fg(Color::Rgb(48, 48, 48)),
-        },
+        Tok::Comment => (SYN_COMMENT, Modifier::ITALIC),
+        Tok::Plain => (CODE_FG, Modifier::empty()),
     };
-    st.bg(base_bg)
+
+    let shaded = match tone {
+        RowTone::Active => {
+            if flash {
+                dim_rgb(fg, 1.12)
+            } else {
+                fg
+            }
+        }
+        RowTone::PlainDoc => {
+            if tok == Tok::Str {
+                fg
+            } else {
+                dim_rgb(fg, 0.90)
+            }
+        }
+        RowTone::Header => dim_rgb(fg, 0.80),
+        RowTone::Past => {
+            if tok == Tok::Str {
+                fg
+            } else {
+                dim_rgb(fg, 0.74)
+            }
+        }
+    };
+
+    let mut st = Style::default().fg(shaded).bg(base_bg);
+    if !modifier.is_empty() {
+        st = st.add_modifier(modifier);
+    }
+    st
 }
 
 fn is_reserved(word: &str) -> bool {
@@ -289,6 +330,28 @@ fn push_tok(buf: &mut Vec<(Tok, String)>, tok: Tok, s: impl Into<String>) {
     }
 }
 
+fn push_quoted(buf: &mut Vec<(Tok, String)>, quote: &str, escaped_body: &str) {
+    push_tok(buf, Tok::Quote, quote);
+    let mut seg = String::new();
+    let mut chars = escaped_body.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            if let Some(next) = chars.next() {
+                if !seg.is_empty() {
+                    push_tok(buf, Tok::Str, std::mem::take(&mut seg));
+                }
+                push_tok(buf, Tok::Escape, format!("\\{next}"));
+                continue;
+            }
+        }
+        seg.push(ch);
+    }
+    if !seg.is_empty() {
+        push_tok(buf, Tok::Str, seg);
+    }
+    push_tok(buf, Tok::Quote, quote);
+}
+
 fn header_lines(title: &str, artist: &str, lang: CodeLang) -> Vec<Vec<(Tok, String)>> {
     let who = if artist.is_empty() {
         title.to_owned()
@@ -301,9 +364,9 @@ fn header_lines(title: &str, artist: &str, lang: CodeLang) -> Vec<Vec<(Tok, Stri
         CodeLang::Rust => {
             push_tok(&mut l1, Tok::Comment, format!("// {who}"));
             push_tok(&mut l2, Tok::Kw, "fn ");
-            push_tok(&mut l2, Tok::Ident, snake_ident(title, 2, "play"));
+            push_tok(&mut l2, Tok::Fn, snake_ident(title, 2, "play"));
             push_tok(&mut l2, Tok::Punct, "(");
-            push_tok(&mut l2, Tok::Ident, "mood");
+            push_tok(&mut l2, Tok::Var, "mood");
             push_tok(&mut l2, Tok::Punct, ": ");
             push_tok(&mut l2, Tok::Type, "&str");
             push_tok(&mut l2, Tok::Punct, ") {");
@@ -311,28 +374,53 @@ fn header_lines(title: &str, artist: &str, lang: CodeLang) -> Vec<Vec<(Tok, Stri
         CodeLang::Python => {
             push_tok(&mut l1, Tok::Comment, format!("# {who}"));
             push_tok(&mut l2, Tok::Kw, "def ");
-            push_tok(&mut l2, Tok::Ident, snake_ident(title, 2, "play"));
+            push_tok(&mut l2, Tok::Fn, snake_ident(title, 2, "play"));
             push_tok(&mut l2, Tok::Punct, "(");
-            push_tok(&mut l2, Tok::Ident, "mood");
+            push_tok(&mut l2, Tok::Var, "mood");
             push_tok(&mut l2, Tok::Punct, ": ");
             push_tok(&mut l2, Tok::Type, "str");
-            push_tok(&mut l2, Tok::Punct, ") -> ");
+            push_tok(&mut l2, Tok::Punct, ")");
+            push_tok(&mut l2, Tok::Op, " -> ");
             push_tok(&mut l2, Tok::Type, "None");
             push_tok(&mut l2, Tok::Punct, ":");
         }
         CodeLang::JavaScript => {
             push_tok(&mut l1, Tok::Comment, format!("// {who}"));
             push_tok(&mut l2, Tok::Kw, "async function ");
-            push_tok(&mut l2, Tok::Ident, camel_ident(title, 2, "play"));
+            push_tok(&mut l2, Tok::Fn, camel_ident(title, 2, "play"));
             push_tok(&mut l2, Tok::Punct, "(");
-            push_tok(&mut l2, Tok::Ident, "mood");
+            push_tok(&mut l2, Tok::Var, "mood");
             push_tok(&mut l2, Tok::Punct, ") {");
         }
     }
     vec![l1, l2]
 }
 
-/// Convert one lyric line into a varied, idiomatic, readable code statement.
+fn footer_line(title: &str, lang: CodeLang) -> (Vec<(Tok, String)>, usize) {
+    let mut t = Vec::new();
+    match lang {
+        CodeLang::Rust | CodeLang::JavaScript => {
+            push_tok(&mut t, Tok::Punct, "}");
+            (t, 1)
+        }
+        CodeLang::Python => {
+            push_tok(&mut t, Tok::Fn, snake_ident(title, 2, "play"));
+            push_tok(&mut t, Tok::Punct, "(");
+            push_quoted(&mut t, "\"", "live");
+            push_tok(&mut t, Tok::Punct, ")");
+            (t, 0)
+        }
+    }
+}
+
+fn body_bracket_depth(lang: CodeLang) -> usize {
+    match lang {
+        CodeLang::Rust | CodeLang::JavaScript => 1,
+        CodeLang::Python => 0,
+    }
+}
+
+/// Convert one lyric line into a varied, idiomatic, Prettier-colored code statement.
 fn code_tokens_for_lyric(text: &str, idx: usize, lang: CodeLang) -> Vec<(Tok, String)> {
     let trimmed = text.trim();
     let mut t = Vec::new();
@@ -345,7 +433,7 @@ fn code_tokens_for_lyric(text: &str, idx: usize, lang: CodeLang) -> Vec<(Tok, St
         return t;
     }
 
-    let q = format!("\"{}\"", escape_double(trimmed));
+    let escaped = escape_double(trimmed);
     let fallback = format!("line_{:02}", idx + 1);
     let variant = idx % 8;
 
@@ -354,61 +442,72 @@ fn code_tokens_for_lyric(text: &str, idx: usize, lang: CodeLang) -> Vec<(Tok, St
             let id = snake_ident(trimmed, 2, &fallback);
             match variant {
                 0 => {
-                    push_tok(&mut t, Tok::Kw, "  fn ");
-                    push_tok(&mut t, Tok::Ident, id);
-                    push_tok(&mut t, Tok::Punct, "() -> ");
+                    push_tok(&mut t, Tok::Plain, "  ");
+                    push_tok(&mut t, Tok::Kw, "fn ");
+                    push_tok(&mut t, Tok::Fn, id);
+                    push_tok(&mut t, Tok::Punct, "()");
+                    push_tok(&mut t, Tok::Op, " -> ");
                     push_tok(&mut t, Tok::Type, "&str");
                     push_tok(&mut t, Tok::Punct, " { ");
-                    push_tok(&mut t, Tok::Str, q);
+                    push_quoted(&mut t, "\"", &escaped);
                     push_tok(&mut t, Tok::Punct, " }");
                 }
                 1 => {
-                    push_tok(&mut t, Tok::Kw, "  let ");
-                    push_tok(&mut t, Tok::Ident, id);
-                    push_tok(&mut t, Tok::Punct, " = ");
-                    push_tok(&mut t, Tok::Str, q);
+                    push_tok(&mut t, Tok::Plain, "  ");
+                    push_tok(&mut t, Tok::Kw, "let ");
+                    push_tok(&mut t, Tok::Var, id);
+                    push_tok(&mut t, Tok::Op, " = ");
+                    push_quoted(&mut t, "\"", &escaped);
                     push_tok(&mut t, Tok::Punct, ";");
                 }
                 2 => {
-                    push_tok(&mut t, Tok::Ident, "  println!");
+                    push_tok(&mut t, Tok::Plain, "  ");
+                    push_tok(&mut t, Tok::Macro, "println!");
                     push_tok(&mut t, Tok::Punct, "(");
-                    push_tok(&mut t, Tok::Str, q);
+                    push_quoted(&mut t, "\"", &escaped);
                     push_tok(&mut t, Tok::Punct, ");");
                 }
                 3 => {
-                    push_tok(&mut t, Tok::Ident, "  emit");
+                    push_tok(&mut t, Tok::Plain, "  ");
+                    push_tok(&mut t, Tok::Fn, "emit");
                     push_tok(&mut t, Tok::Punct, "(");
-                    push_tok(&mut t, Tok::Str, q);
+                    push_quoted(&mut t, "\"", &escaped);
                     push_tok(&mut t, Tok::Punct, ");");
                 }
                 4 => {
-                    push_tok(&mut t, Tok::Kw, "  if ");
-                    push_tok(&mut t, Tok::Ident, "playing");
+                    push_tok(&mut t, Tok::Plain, "  ");
+                    push_tok(&mut t, Tok::Kw, "if ");
+                    push_tok(&mut t, Tok::Var, "playing");
                     push_tok(&mut t, Tok::Punct, " { ");
-                    push_tok(&mut t, Tok::Ident, "sing");
+                    push_tok(&mut t, Tok::Fn, "sing");
                     push_tok(&mut t, Tok::Punct, "(");
-                    push_tok(&mut t, Tok::Str, q);
+                    push_quoted(&mut t, "\"", &escaped);
                     push_tok(&mut t, Tok::Punct, "); }");
                 }
                 5 => {
-                    push_tok(&mut t, Tok::Kw, "  match ");
-                    push_tok(&mut t, Tok::Ident, "mood");
-                    push_tok(&mut t, Tok::Punct, " { _ => ");
-                    push_tok(&mut t, Tok::Str, q);
+                    push_tok(&mut t, Tok::Plain, "  ");
+                    push_tok(&mut t, Tok::Kw, "match ");
+                    push_tok(&mut t, Tok::Var, "mood");
+                    push_tok(&mut t, Tok::Punct, " { ");
+                    push_tok(&mut t, Tok::Special, "_");
+                    push_tok(&mut t, Tok::Op, " => ");
+                    push_quoted(&mut t, "\"", &escaped);
                     push_tok(&mut t, Tok::Punct, " };");
                 }
                 6 => {
-                    push_tok(&mut t, Tok::Ident, "  verse");
+                    push_tok(&mut t, Tok::Plain, "  ");
+                    push_tok(&mut t, Tok::Var, "verse");
                     push_tok(&mut t, Tok::Punct, ".");
-                    push_tok(&mut t, Tok::Ident, "push");
+                    push_tok(&mut t, Tok::Fn, "push");
                     push_tok(&mut t, Tok::Punct, "(");
-                    push_tok(&mut t, Tok::Str, q);
+                    push_quoted(&mut t, "\"", &escaped);
                     push_tok(&mut t, Tok::Punct, ");");
                 }
                 _ => {
-                    push_tok(&mut t, Tok::Ident, "  echo");
+                    push_tok(&mut t, Tok::Plain, "  ");
+                    push_tok(&mut t, Tok::Fn, "echo");
                     push_tok(&mut t, Tok::Punct, "(");
-                    push_tok(&mut t, Tok::Str, q);
+                    push_quoted(&mut t, "\"", &escaped);
                     push_tok(&mut t, Tok::Punct, ").");
                     push_tok(&mut t, Tok::Kw, "await");
                     push_tok(&mut t, Tok::Punct, ";");
@@ -419,55 +518,63 @@ fn code_tokens_for_lyric(text: &str, idx: usize, lang: CodeLang) -> Vec<(Tok, St
             let id = snake_ident(trimmed, 2, &fallback);
             match variant {
                 0 => {
-                    push_tok(&mut t, Tok::Kw, "  def ");
-                    push_tok(&mut t, Tok::Ident, id);
+                    push_tok(&mut t, Tok::Plain, "  ");
+                    push_tok(&mut t, Tok::Kw, "def ");
+                    push_tok(&mut t, Tok::Fn, id);
                     push_tok(&mut t, Tok::Punct, "(): ");
                     push_tok(&mut t, Tok::Kw, "return ");
-                    push_tok(&mut t, Tok::Str, q);
+                    push_quoted(&mut t, "\"", &escaped);
                 }
                 1 => {
-                    push_tok(&mut t, Tok::Ident, format!("  {id}"));
-                    push_tok(&mut t, Tok::Punct, " = ");
-                    push_tok(&mut t, Tok::Str, q);
+                    push_tok(&mut t, Tok::Plain, "  ");
+                    push_tok(&mut t, Tok::Var, id);
+                    push_tok(&mut t, Tok::Op, " = ");
+                    push_quoted(&mut t, "\"", &escaped);
                 }
                 2 => {
-                    push_tok(&mut t, Tok::Ident, "  print");
+                    push_tok(&mut t, Tok::Plain, "  ");
+                    push_tok(&mut t, Tok::Macro, "print");
                     push_tok(&mut t, Tok::Punct, "(");
-                    push_tok(&mut t, Tok::Str, q);
+                    push_quoted(&mut t, "\"", &escaped);
                     push_tok(&mut t, Tok::Punct, ")");
                 }
                 3 => {
-                    push_tok(&mut t, Tok::Kw, "  yield ");
-                    push_tok(&mut t, Tok::Str, q);
+                    push_tok(&mut t, Tok::Plain, "  ");
+                    push_tok(&mut t, Tok::Kw, "yield ");
+                    push_quoted(&mut t, "\"", &escaped);
                 }
                 4 => {
-                    push_tok(&mut t, Tok::Kw, "  if ");
-                    push_tok(&mut t, Tok::Ident, "playing");
+                    push_tok(&mut t, Tok::Plain, "  ");
+                    push_tok(&mut t, Tok::Kw, "if ");
+                    push_tok(&mut t, Tok::Var, "playing");
                     push_tok(&mut t, Tok::Punct, ": ");
-                    push_tok(&mut t, Tok::Ident, "sing");
+                    push_tok(&mut t, Tok::Fn, "sing");
                     push_tok(&mut t, Tok::Punct, "(");
-                    push_tok(&mut t, Tok::Str, q);
+                    push_quoted(&mut t, "\"", &escaped);
                     push_tok(&mut t, Tok::Punct, ")");
                 }
                 5 => {
-                    push_tok(&mut t, Tok::Kw, "  await ");
-                    push_tok(&mut t, Tok::Ident, "emit");
+                    push_tok(&mut t, Tok::Plain, "  ");
+                    push_tok(&mut t, Tok::Kw, "await ");
+                    push_tok(&mut t, Tok::Fn, "emit");
                     push_tok(&mut t, Tok::Punct, "(");
-                    push_tok(&mut t, Tok::Str, q);
+                    push_quoted(&mut t, "\"", &escaped);
                     push_tok(&mut t, Tok::Punct, ")");
                 }
                 6 => {
-                    push_tok(&mut t, Tok::Ident, "  verse");
+                    push_tok(&mut t, Tok::Plain, "  ");
+                    push_tok(&mut t, Tok::Var, "verse");
                     push_tok(&mut t, Tok::Punct, ".");
-                    push_tok(&mut t, Tok::Ident, "append");
+                    push_tok(&mut t, Tok::Fn, "append");
                     push_tok(&mut t, Tok::Punct, "(");
-                    push_tok(&mut t, Tok::Str, q);
+                    push_quoted(&mut t, "\"", &escaped);
                     push_tok(&mut t, Tok::Punct, ")");
                 }
                 _ => {
-                    push_tok(&mut t, Tok::Kw, "  return ");
-                    push_tok(&mut t, Tok::Ident, "f");
-                    push_tok(&mut t, Tok::Str, q);
+                    push_tok(&mut t, Tok::Plain, "  ");
+                    push_tok(&mut t, Tok::Kw, "return ");
+                    push_tok(&mut t, Tok::Special, "f");
+                    push_quoted(&mut t, "\"", &escaped);
                 }
             }
         }
@@ -475,64 +582,74 @@ fn code_tokens_for_lyric(text: &str, idx: usize, lang: CodeLang) -> Vec<(Tok, St
             let id = camel_ident(trimmed, 2, &fallback);
             match variant {
                 0 => {
-                    push_tok(&mut t, Tok::Kw, "  const ");
-                    push_tok(&mut t, Tok::Ident, id);
-                    push_tok(&mut t, Tok::Punct, " = () => ");
-                    push_tok(&mut t, Tok::Str, q);
+                    push_tok(&mut t, Tok::Plain, "  ");
+                    push_tok(&mut t, Tok::Kw, "const ");
+                    push_tok(&mut t, Tok::Fn, id);
+                    push_tok(&mut t, Tok::Op, " = ");
+                    push_tok(&mut t, Tok::Punct, "()");
+                    push_tok(&mut t, Tok::Op, " => ");
+                    push_quoted(&mut t, "\"", &escaped);
                     push_tok(&mut t, Tok::Punct, ";");
                 }
                 1 => {
-                    push_tok(&mut t, Tok::Kw, "  const ");
-                    push_tok(&mut t, Tok::Ident, id);
-                    push_tok(&mut t, Tok::Punct, " = ");
-                    push_tok(&mut t, Tok::Str, q);
+                    push_tok(&mut t, Tok::Plain, "  ");
+                    push_tok(&mut t, Tok::Kw, "const ");
+                    push_tok(&mut t, Tok::Var, id);
+                    push_tok(&mut t, Tok::Op, " = ");
+                    push_quoted(&mut t, "\"", &escaped);
                     push_tok(&mut t, Tok::Punct, ";");
                 }
                 2 => {
-                    push_tok(&mut t, Tok::Ident, "  console");
+                    push_tok(&mut t, Tok::Plain, "  ");
+                    push_tok(&mut t, Tok::Special, "console");
                     push_tok(&mut t, Tok::Punct, ".");
-                    push_tok(&mut t, Tok::Ident, "log");
+                    push_tok(&mut t, Tok::Fn, "log");
                     push_tok(&mut t, Tok::Punct, "(");
-                    push_tok(&mut t, Tok::Str, q);
+                    push_quoted(&mut t, "\"", &escaped);
                     push_tok(&mut t, Tok::Punct, ");");
                 }
                 3 => {
-                    push_tok(&mut t, Tok::Kw, "  await ");
-                    push_tok(&mut t, Tok::Ident, "emit");
+                    push_tok(&mut t, Tok::Plain, "  ");
+                    push_tok(&mut t, Tok::Kw, "await ");
+                    push_tok(&mut t, Tok::Fn, "emit");
                     push_tok(&mut t, Tok::Punct, "(");
-                    push_tok(&mut t, Tok::Str, q);
+                    push_quoted(&mut t, "\"", &escaped);
                     push_tok(&mut t, Tok::Punct, ");");
                 }
                 4 => {
-                    push_tok(&mut t, Tok::Kw, "  if ");
+                    push_tok(&mut t, Tok::Plain, "  ");
+                    push_tok(&mut t, Tok::Kw, "if ");
                     push_tok(&mut t, Tok::Punct, "(");
-                    push_tok(&mut t, Tok::Ident, "playing");
+                    push_tok(&mut t, Tok::Var, "playing");
                     push_tok(&mut t, Tok::Punct, ") ");
-                    push_tok(&mut t, Tok::Ident, "sing");
+                    push_tok(&mut t, Tok::Fn, "sing");
                     push_tok(&mut t, Tok::Punct, "(");
-                    push_tok(&mut t, Tok::Str, q);
+                    push_quoted(&mut t, "\"", &escaped);
                     push_tok(&mut t, Tok::Punct, ");");
                 }
                 5 => {
-                    let tpl = format!("`{}`", escape_backtick(trimmed));
-                    push_tok(&mut t, Tok::Kw, "  return ");
-                    push_tok(&mut t, Tok::Str, tpl);
+                    let tpl = escape_backtick(trimmed);
+                    push_tok(&mut t, Tok::Plain, "  ");
+                    push_tok(&mut t, Tok::Kw, "return ");
+                    push_quoted(&mut t, "`", &tpl);
                     push_tok(&mut t, Tok::Punct, ";");
                 }
                 6 => {
-                    push_tok(&mut t, Tok::Kw, "  function ");
-                    push_tok(&mut t, Tok::Ident, id);
+                    push_tok(&mut t, Tok::Plain, "  ");
+                    push_tok(&mut t, Tok::Kw, "function ");
+                    push_tok(&mut t, Tok::Fn, id);
                     push_tok(&mut t, Tok::Punct, "() { ");
                     push_tok(&mut t, Tok::Kw, "return ");
-                    push_tok(&mut t, Tok::Str, q);
+                    push_quoted(&mut t, "\"", &escaped);
                     push_tok(&mut t, Tok::Punct, "; }");
                 }
                 _ => {
-                    push_tok(&mut t, Tok::Ident, "  verse");
+                    push_tok(&mut t, Tok::Plain, "  ");
+                    push_tok(&mut t, Tok::Var, "verse");
                     push_tok(&mut t, Tok::Punct, ".");
-                    push_tok(&mut t, Tok::Ident, "push");
+                    push_tok(&mut t, Tok::Fn, "push");
                     push_tok(&mut t, Tok::Punct, "(");
-                    push_tok(&mut t, Tok::Str, q);
+                    push_quoted(&mut t, "\"", &escaped);
                     push_tok(&mut t, Tok::Punct, ");");
                 }
             }
@@ -548,14 +665,31 @@ struct CharCell {
     w: usize,
 }
 
-fn flatten_tokens(tokens: &[(Tok, String)]) -> Vec<CharCell> {
+fn flatten_tokens(tokens: &[(Tok, String)], initial_depth: usize) -> Vec<CharCell> {
     let mut out = Vec::new();
+    let mut depth = initial_depth;
     for (tok, s) in tokens {
         for g in s.graphemes(true) {
+            let cell_tok = if *tok == Tok::Punct {
+                match g {
+                    "(" | "[" | "{" => {
+                        let bt = bracket_tok(depth);
+                        depth = depth.saturating_add(1);
+                        bt
+                    }
+                    ")" | "]" | "}" => {
+                        depth = depth.saturating_sub(1);
+                        bracket_tok(depth)
+                    }
+                    _ => *tok,
+                }
+            } else {
+                *tok
+            };
             out.push(CharCell {
                 w: g.width().max(usize::from(!g.is_empty())),
                 g: g.to_owned(),
-                tok: *tok,
+                tok: cell_tok,
             });
         }
     }
@@ -673,12 +807,13 @@ fn push_wrapped_statement(
     cue_ms: Option<u64>,
     tone: RowTone,
     tokens: &[(Tok, String)],
+    initial_depth: usize,
     code_w: usize,
     visible_limit: Option<usize>,
     show_cursor: bool,
     flash_tail: usize,
 ) -> (usize, usize) {
-    let all = flatten_tokens(tokens);
+    let all = flatten_tokens(tokens, initial_depth);
     push_wrapped_cells(
         rows,
         line_no,
@@ -702,6 +837,11 @@ fn render_editor_rows(
     typing: bool,
     hits: &mut Vec<Hit>,
 ) {
+    if area.is_empty() {
+        return;
+    }
+    // Paint a deep obsidian-slate editor backdrop so background sparkles stay outside code lines.
+    f.render_widget(Block::default().style(Style::default().bg(CODE_BG)), area);
     let blink_on = typing || (frame / 6) % 2 == 0;
     for (vy, rect) in area.rows().enumerate() {
         let Some(row) = rows.get(start + vy) else {
@@ -710,7 +850,7 @@ fn render_editor_rows(
             f.render_widget(
                 Paragraph::new(Line::from(vec![Span::styled(
                     format!("{pad}~ "),
-                    Style::default().fg(Color::Rgb(30, 30, 30)),
+                    Style::default().fg(CODE_TILDE).bg(CODE_BG),
                 )])),
                 rect,
             );
@@ -720,7 +860,7 @@ fn render_editor_rows(
             push_hit(hits, rect, Action::SeekLyric(ms));
         }
         let is_active = row.tone == RowTone::Active;
-        let bg = if is_active { ACTIVE_ROW_BG } else { VOID };
+        let bg = if is_active { CODE_ACTIVE_BG } else { CODE_BG };
 
         let num_str = match row.line_no {
             Some(n) => format!(" {n:>gutter_digits$} "),
@@ -728,20 +868,22 @@ fn render_editor_rows(
         };
         let num_style = if is_active {
             Style::default()
-                .fg(Color::Rgb(228, 228, 228))
+                .fg(SYN_GOLD)
                 .bg(bg)
                 .add_modifier(Modifier::BOLD)
-        } else if row.tone == RowTone::Upcoming {
-            Style::default().fg(Color::Rgb(38, 38, 38)).bg(bg)
         } else {
-            Style::default().fg(Color::Rgb(62, 62, 62)).bg(bg)
+            Style::default().fg(CODE_GUTTER_NUM).bg(bg)
         };
         let mut spans = vec![
             Span::styled(num_str, num_style),
             Span::styled(
                 "│ ",
                 Style::default()
-                    .fg(if is_active { ASH } else { GUTTER_RULE })
+                    .fg(if is_active {
+                        CODE_GUTTER_ACTIVE
+                    } else {
+                        CODE_RULE
+                    })
                     .bg(bg),
             ),
         ];
@@ -766,7 +908,7 @@ fn render_editor_rows(
             let (sym, st) = if blink_on {
                 ("█", Style::default().fg(WHITE).bg(bg))
             } else {
-                ("▏", Style::default().fg(Color::Rgb(96, 96, 96)).bg(bg))
+                ("▏", Style::default().fg(CODE_GUTTER_ACTIVE).bg(bg))
             };
             spans.push(Span::styled(sym, st));
             used += 1;
@@ -781,11 +923,70 @@ fn render_editor_rows(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EditorBadge {
+    Insert,
+    Done,
+    Normal,
+    Paused,
+    Ready,
+    ReadOnly,
+}
+
+impl EditorBadge {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Insert => "INSERT",
+            Self::Done => "DONE",
+            Self::Normal => "NORMAL",
+            Self::Paused => "PAUSED",
+            Self::Ready => "READY",
+            Self::ReadOnly => "READONLY",
+        }
+    }
+
+    fn style(self) -> Style {
+        let fg = match self {
+            Self::Insert => SYN_GREEN,
+            Self::Done => Color::Rgb(125, 218, 142),
+            Self::Normal => WHITE,
+            Self::Paused => SYN_GOLD,
+            Self::Ready => Color::Rgb(192, 192, 192),
+            Self::ReadOnly => Color::Rgb(164, 164, 164),
+        };
+        Style::default()
+            .fg(fg)
+            .bg(CODE_BADGE_BG)
+            .add_modifier(Modifier::BOLD)
+    }
+}
+
+fn lang_accent(lang: CodeLang) -> Color {
+    match lang {
+        CodeLang::Rust => SYN_ORANGE,
+        CodeLang::Python => SYN_BLUE,
+        CodeLang::JavaScript => SYN_GOLD,
+    }
+}
+
+fn run_command_parts(lang: CodeLang, filename: &str) -> (&'static str, String) {
+    match lang {
+        CodeLang::Rust => ("cargo", format!("run -q -- {filename}")),
+        CodeLang::Python => ("python3", filename.to_owned()),
+        CodeLang::JavaScript => ("node", filename.to_owned()),
+    }
+}
+
+fn format_clock_ms(ms: u64) -> String {
+    let secs = ms / 1000;
+    format!("{}:{:02}", secs / 60, secs % 60)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_editor_status(
     f: &mut Frame,
     rect: Rect,
-    mode_tag: &str,
-    mode_active: bool,
+    badge_kind: EditorBadge,
     filename: &str,
     ln: usize,
     total_ln: usize,
@@ -796,45 +997,267 @@ fn draw_editor_status(
     if rect.is_empty() {
         return;
     }
-    f.render_widget(Block::default().style(Style::default().bg(SURFACE)), rect);
-    let badge = format!(" {mode_tag} ");
-    let badge_st = if mode_active {
-        Style::default()
-            .fg(VOID)
-            .bg(WHITE)
-            .add_modifier(Modifier::BOLD)
-    } else {
-        Style::default()
-            .fg(SILVER)
-            .bg(WELL)
-            .add_modifier(Modifier::BOLD)
-    };
-    let right = match extra {
-        Some(e) => format!(" {e}  {} ", lang.name()),
-        None => format!(" Ln {ln}/{total_ln}, Col {col}  {} ", lang.name()),
+    f.render_widget(
+        Block::default().style(Style::default().bg(CODE_STATUS_BG)),
+        rect,
+    );
+    let badge = format!(" {} ", badge_kind.label());
+    let lang_txt = format!("{} ", lang.name());
+    let pos_txt = match extra {
+        Some(e) => format!(" {e}  "),
+        None => format!(" Ln {ln}/{total_ln}, Col {col}  "),
     };
     let bw = badge.width();
-    let rw = right.width();
+    let lw = lang_txt.width();
+    let pw = pos_txt.width();
+    let rw = pw + lw;
     let w = rect.width as usize;
     let mid_w = w.saturating_sub(bw + rw);
 
-    let mut spans = vec![Span::styled(badge, badge_st)];
+    let mut spans = vec![Span::styled(badge, badge_kind.style())];
     if mid_w > 0 {
         let name = clip(&format!("  {filename}"), mid_w);
         let pad = mid_w.saturating_sub(name.width());
-        spans.push(Span::styled(name, Style::default().fg(DIM).bg(SURFACE)));
+        spans.push(Span::styled(
+            name,
+            Style::default().fg(CODE_FG).bg(CODE_STATUS_BG),
+        ));
         if pad > 0 {
-            spans.push(Span::styled(" ".repeat(pad), Style::default().bg(SURFACE)));
+            spans.push(Span::styled(
+                " ".repeat(pad),
+                Style::default().bg(CODE_STATUS_BG),
+            ));
         }
     }
-    if w > bw + 2 {
-        let r_txt = clip(&right, w.saturating_sub(bw));
-        spans.push(Span::styled(r_txt, Style::default().fg(ASH).bg(SURFACE)));
+    let rem = w.saturating_sub(bw);
+    if rem >= rw {
+        spans.push(Span::styled(
+            pos_txt,
+            Style::default().fg(SYN_SLATE).bg(CODE_STATUS_BG),
+        ));
+        spans.push(Span::styled(
+            lang_txt,
+            Style::default()
+                .fg(lang_accent(lang))
+                .bg(CODE_STATUS_BG)
+                .add_modifier(Modifier::BOLD),
+        ));
+    } else if rem > 2 {
+        let combined = clip(&format!("{pos_txt}{lang_txt}"), rem);
+        spans.push(Span::styled(
+            combined,
+            Style::default().fg(SYN_SLATE).bg(CODE_STATUS_BG),
+        ));
     }
     f.render_widget(Paragraph::new(Line::from(spans)), rect);
 }
 
-/// Live-coding synced lyrics: authentic monochrome code buffer typing each cue from `0`.
+fn draw_output_panel(
+    f: &mut Frame,
+    rect: Rect,
+    lang: CodeLang,
+    filename: &str,
+    completed: &[&str],
+    is_done: bool,
+    duration_ms: u64,
+) {
+    if rect.height < 2 || rect.width < 12 {
+        return;
+    }
+    f.render_widget(
+        Block::default().style(Style::default().bg(CODE_OUTPUT_BG)),
+        rect,
+    );
+    let w = rect.width as usize;
+    let total_out = completed.len();
+
+    // Row 0: compact lifted terminal header strip (`● OUTPUT · stdout` or `● OUTPUT · 0 errors`).
+    let header_rect = Rect::new(rect.x, rect.y, rect.width, 1);
+    let mut h_spans = Vec::new();
+    let dot_color = if is_done { SYN_GREEN } else { SYN_CYAN };
+    let status_lbl = if is_done { "0 errors" } else { "stdout" };
+    let left_plain = format!(" ● OUTPUT · {status_lbl} ");
+    let right_plain = if is_done {
+        " exit 0 ".to_owned()
+    } else {
+        format!(" {total_out} out ")
+    };
+
+    if left_plain.width() <= w {
+        h_spans.push(Span::styled(
+            " ● ",
+            Style::default()
+                .fg(dot_color)
+                .bg(CODE_OUT_HEAD_BG)
+                .add_modifier(Modifier::BOLD),
+        ));
+        h_spans.push(Span::styled(
+            "OUTPUT",
+            Style::default()
+                .fg(CODE_FG)
+                .bg(CODE_OUT_HEAD_BG)
+                .add_modifier(Modifier::BOLD),
+        ));
+        h_spans.push(Span::styled(
+            " · ",
+            Style::default().fg(SYN_SLATE).bg(CODE_OUT_HEAD_BG),
+        ));
+        h_spans.push(Span::styled(
+            format!("{status_lbl} "),
+            Style::default().fg(dot_color).bg(CODE_OUT_HEAD_BG),
+        ));
+        let show_right = w >= left_plain.width() + right_plain.width() + 2;
+        let fill_w = w
+            .saturating_sub(left_plain.width())
+            .saturating_sub(if show_right { right_plain.width() } else { 0 });
+        if fill_w > 0 {
+            h_spans.push(Span::styled(
+                " ".repeat(fill_w),
+                Style::default().bg(CODE_OUT_HEAD_BG),
+            ));
+        }
+        if show_right {
+            let r_st = if is_done {
+                Style::default()
+                    .fg(SYN_GREEN)
+                    .bg(CODE_BADGE_BG)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(SYN_SLATE).bg(CODE_OUT_HEAD_BG)
+            };
+            h_spans.push(Span::styled(right_plain, r_st));
+        }
+    } else {
+        h_spans.push(Span::styled(
+            clip(&left_plain, w),
+            Style::default().fg(dot_color).bg(CODE_OUT_HEAD_BG),
+        ));
+    }
+    f.render_widget(Paragraph::new(Line::from(h_spans)), header_rect);
+
+    // Row 1: shell invocation line (`$ cargo run -q -- file.rs`, `$ python3 file.py`, `$ node file.js`).
+    let cmd_rect = Rect::new(rect.x, rect.y + 1, rect.width, 1);
+    let (runner, args) = run_command_parts(lang, filename);
+    let prefix = " $ ";
+    let rem_after_prefix = w.saturating_sub(prefix.width());
+    let mut cmd_spans = vec![Span::styled(
+        prefix,
+        Style::default()
+            .fg(SYN_PURPLE)
+            .bg(CODE_OUTPUT_BG)
+            .add_modifier(Modifier::BOLD),
+    )];
+    if runner.width() < rem_after_prefix {
+        cmd_spans.push(Span::styled(
+            runner,
+            Style::default().fg(SYN_BLUE).bg(CODE_OUTPUT_BG),
+        ));
+        let arg_rem = rem_after_prefix.saturating_sub(runner.width() + 1);
+        if arg_rem > 0 {
+            cmd_spans.push(Span::styled(
+                format!(" {}", clip(&args, arg_rem)),
+                Style::default().fg(SYN_SLATE).bg(CODE_OUTPUT_BG),
+            ));
+        }
+    } else if rem_after_prefix > 0 {
+        cmd_spans.push(Span::styled(
+            clip(&format!("{runner} {args}"), rem_after_prefix),
+            Style::default().fg(SYN_BLUE).bg(CODE_OUTPUT_BG),
+        ));
+    }
+    f.render_widget(Paragraph::new(Line::from(cmd_spans)), cmd_rect);
+
+    // Middle rows: already-finished lyric lines printed to stdout (never future/untyped text).
+    let show_summary = is_done && rect.height >= 3;
+    let body_rows = rect.height.saturating_sub(2 + u16::from(show_summary)) as usize;
+    if body_rows > 0 && !completed.is_empty() {
+        let start = completed.len().saturating_sub(body_rows);
+        let tail = &completed[start..];
+        let last_i = tail.len().saturating_sub(1);
+        let text_max = w.saturating_sub(4);
+        for (i, line) in tail.iter().enumerate() {
+            let row_rect = Rect::new(rect.x, rect.y + 2 + i as u16, rect.width, 1);
+            let is_latest = i == last_i && !is_done;
+            let arrow_fg = if is_latest {
+                SYN_CYAN
+            } else if is_done {
+                SYN_GREEN_SOFT
+            } else {
+                SYN_SLATE
+            };
+            let txt_fg = if is_latest {
+                CODE_FG
+            } else if is_done {
+                Color::Rgb(190, 200, 214)
+            } else {
+                Color::Rgb(144, 152, 166)
+            };
+            let spans = vec![
+                Span::styled(
+                    " › ",
+                    Style::default()
+                        .fg(arrow_fg)
+                        .bg(CODE_OUTPUT_BG)
+                        .add_modifier(if is_latest {
+                            Modifier::BOLD
+                        } else {
+                            Modifier::empty()
+                        }),
+                ),
+                Span::styled(
+                    clip(line, text_max),
+                    Style::default().fg(txt_fg).bg(CODE_OUTPUT_BG),
+                ),
+            ];
+            f.render_widget(Paragraph::new(Line::from(spans)), row_rect);
+        }
+    }
+
+    // Final row when the track's last cue completes typing: exit summary.
+    if show_summary {
+        let sum_rect = Rect::new(rect.x, rect.bottom() - 1, rect.width, 1);
+        let noun = if total_out == 1 { "line" } else { "lines" };
+        let time_str = format_clock_ms(duration_ms);
+        let full = format!(" ✓ Finished · {total_out} {noun} · exit code 0 ({time_str})");
+        let spans = if full.width() <= w {
+            vec![
+                Span::styled(
+                    " ✓ Finished",
+                    Style::default()
+                        .fg(SYN_GREEN)
+                        .bg(CODE_OUTPUT_BG)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(" · ", Style::default().fg(SYN_SLATE).bg(CODE_OUTPUT_BG)),
+                Span::styled(
+                    format!("{total_out} {noun}"),
+                    Style::default().fg(SYN_GOLD).bg(CODE_OUTPUT_BG),
+                ),
+                Span::styled(" · ", Style::default().fg(SYN_SLATE).bg(CODE_OUTPUT_BG)),
+                Span::styled(
+                    "exit code 0",
+                    Style::default().fg(SYN_GREEN).bg(CODE_OUTPUT_BG),
+                ),
+                Span::styled(
+                    format!(" ({time_str})"),
+                    Style::default().fg(SYN_SLATE).bg(CODE_OUTPUT_BG),
+                ),
+            ]
+        } else {
+            vec![Span::styled(
+                clip(&full, w),
+                Style::default()
+                    .fg(SYN_GREEN)
+                    .bg(CODE_OUTPUT_BG)
+                    .add_modifier(Modifier::BOLD),
+            )]
+        };
+        f.render_widget(Paragraph::new(Line::from(spans)), sum_rect);
+    }
+}
+
+/// Live-coding synced lyrics: Prettier-colored buffer starting empty with zero upcoming spoilers,
+/// line numbers in the gutter, and a live/end-of-song OUTPUT terminal panel.
 pub fn draw_coding_synced(
     f: &mut Frame,
     area: Rect,
@@ -860,22 +1283,103 @@ pub fn draw_coding_synced(
     } else {
         None
     };
+    let body_depth = body_bracket_depth(lang);
+
+    // Pre-compute active cue typewriter progress so we know whether stdout & closing brace emit.
+    let mut active_cells: Vec<CharCell> = Vec::new();
+    let mut active_vis: Option<usize> = None;
+    let mut active_flash: usize = 0;
+    let mut is_typing = false;
+    let mut active_done = false;
+
+    if let Some(ai) = active_idx {
+        let cue = &cues[ai];
+        let toks = code_tokens_for_lyric(&cue.text, ai, lang);
+        active_cells = flatten_tokens(&toks, body_depth);
+        let total_chars = active_cells.len();
+        if d.motion && total_chars > 0 {
+            let since = pos_ms.saturating_sub(cue.ms) as f64;
+            let span = if let Some(next) = cues.get(ai + 1) {
+                next.ms.saturating_sub(cue.ms).clamp(900, 13000) as f64
+            } else {
+                // Keep final-cue typing crisp even when the track has a long instrumental outro.
+                let tail = duration_ms.saturating_sub(cue.ms);
+                if tail > 0 {
+                    tail.clamp(900, 5200) as f64
+                } else {
+                    4200.0
+                }
+            };
+            // Type strictly from 0 across the first ~76% of the cue duration, then rest smoothly.
+            let raw_p = (since / (span * 0.76).max(650.0)).clamp(0.0, 1.0);
+            let ease_p = raw_p * 0.86 + (1.0 - (1.0 - raw_p).powi(2)) * 0.14;
+            let n = (ease_p * total_chars as f64).round() as usize;
+            let still_typing = n < total_chars;
+            is_typing = playing && still_typing;
+            active_done = !still_typing;
+            active_vis = Some(n);
+            active_flash = if is_typing { 2 } else { 0 };
+        } else {
+            active_done = true;
+            active_vis = None;
+            active_flash = 0;
+        }
+    }
+
+    let is_song_done = is_now_playing && active_idx == Some(cues.len() - 1) && active_done;
+
+    // Collect strictly already-finished non-empty lyric lines for stdout (never untyped text).
+    let mut completed_stdout: Vec<&str> = Vec::new();
+    if let Some(ai) = active_idx {
+        for cue in &cues[..ai] {
+            let t = cue.text.trim();
+            if !t.is_empty() {
+                completed_stdout.push(t);
+            }
+        }
+        if active_done {
+            let t = cues[ai].text.trim();
+            if !t.is_empty() {
+                completed_stdout.push(t);
+            }
+        }
+    }
 
     let show_status = area.height >= 6;
-    let body = Rect::new(
+    let avail_h = area.height.saturating_sub(u16::from(show_status));
+    let output_h: u16 = if is_song_done && area.height >= 12 {
+        let want = (3 + completed_stdout.len().min(5)) as u16;
+        let max_out = (avail_h / 2).max(4).min(avail_h.saturating_sub(5));
+        if max_out >= 3 { want.min(max_out) } else { 0 }
+    } else if !completed_stdout.is_empty() && area.height >= 14 {
+        let want = (2 + completed_stdout.len().min(2)).min(4) as u16;
+        if avail_h.saturating_sub(want) >= 7 {
+            want
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+
+    let body_h = avail_h.saturating_sub(output_h);
+    let body = Rect::new(area.x, area.y, area.width, body_h);
+    let output_rect = Rect::new(area.x, body.bottom(), area.width, output_h);
+    let status_rect = Rect::new(
         area.x,
-        area.y,
+        output_rect.bottom(),
         area.width,
-        area.height.saturating_sub(u16::from(show_status)),
+        u16::from(show_status),
     );
-    let has_brace_close = matches!(lang, CodeLang::Rust | CodeLang::JavaScript);
-    let total_lines = 2 + cues.len() + usize::from(has_brace_close);
-    let gutter_digits = total_lines.max(10).to_string().len().max(2);
+
+    // Reserve stable gutter width so the `│` column never shifts mid-song.
+    let max_track_lines = 2 + cues.len() + 1;
+    let gutter_digits = max_track_lines.max(10).to_string().len().max(2);
     let code_w = (body.width as usize)
         .saturating_sub(gutter_digits + 5)
         .max(8);
 
-    let mut rows = Vec::with_capacity(total_lines + 4);
+    let mut rows = Vec::with_capacity(active_idx.map_or(4, |a| a + 5));
     let mut line_no = 1usize;
     for htoks in header_lines(title, artist, lang) {
         push_wrapped_statement(
@@ -884,6 +1388,7 @@ pub fn draw_coding_synced(
             None,
             RowTone::Header,
             &htoks,
+            0,
             code_w,
             None,
             false,
@@ -892,122 +1397,103 @@ pub fn draw_coding_synced(
         line_no += 1;
     }
 
-    let mut focus_row = rows.len().saturating_sub(1);
-    let mut cursor_ln = line_no;
-    let mut cursor_col = 1usize;
-    let mut is_typing = false;
-
-    if is_now_playing && active_idx.is_none() {
-        let mut intro = Vec::new();
-        let dots = ".".repeat((d.frame / 5) % 4);
-        let prefix = if lang == CodeLang::Python { "#" } else { "//" };
-        push_tok(
-            &mut intro,
-            Tok::Comment,
-            format!("  {prefix} waiting for vocals{dots}"),
-        );
-        let (r, c) = push_wrapped_statement(
-            &mut rows,
-            line_no,
-            None,
-            RowTone::Active,
-            &intro,
-            code_w,
-            None,
-            true,
-            0,
-        );
-        focus_row = r;
-        cursor_ln = line_no;
-        cursor_col = c;
-        line_no += 1;
-    }
-
-    for (ci, cue) in cues.iter().enumerate() {
-        let toks = code_tokens_for_lyric(&cue.text, ci, lang);
-        let is_active = active_idx == Some(ci);
-        let is_past = active_idx.is_some_and(|a| ci < a);
-        let tone = if !is_now_playing {
-            RowTone::PlainDoc
-        } else if is_active {
-            RowTone::Active
-        } else if is_past {
-            RowTone::Past
-        } else {
-            RowTone::Upcoming
-        };
-
-        if is_active {
-            let all = flatten_tokens(&toks);
-            let total_chars = all.len();
-            let (vis, flash) = if playing && d.motion && total_chars > 0 {
-                let next_ms = cues
-                    .get(ci + 1)
-                    .map(|c| c.ms)
-                    .unwrap_or_else(|| duration_ms.max(cue.ms + 4500));
-                let since = pos_ms.saturating_sub(cue.ms) as f64;
-                let span = next_ms.saturating_sub(cue.ms).clamp(900, 13000) as f64;
-                // Type strictly from 0 across the first ~76% of the cue duration, then rest smoothly.
-                let raw_p = (since / (span * 0.76).max(650.0)).clamp(0.0, 1.0);
-                let ease_p = raw_p * 0.86 + (1.0 - (1.0 - raw_p).powi(2)) * 0.14;
-                let n = (ease_p * total_chars as f64).round() as usize;
-                let still_typing = n < total_chars;
-                is_typing = still_typing;
-                (Some(n), if still_typing { 2 } else { 0 })
+    let (cursor_ln, cursor_col) = match active_idx {
+        None => {
+            // Completely clean blank start — zero upcoming lyric spoilers.
+            let mut blank = Vec::new();
+            if is_now_playing {
+                push_tok(&mut blank, Tok::Plain, "  ");
             } else {
-                (None, 0)
-            };
-            let (first, col) = push_wrapped_cells(
+                let prefix = if lang == CodeLang::Python { "#" } else { "//" };
+                push_tok(
+                    &mut blank,
+                    Tok::Comment,
+                    format!("  {prefix} press Space to run & type lyrics..."),
+                );
+            }
+            let (_, c) = push_wrapped_statement(
                 &mut rows,
                 line_no,
-                Some(cue.ms),
+                None,
                 RowTone::Active,
-                &all,
-                code_w,
-                vis,
-                true,
-                flash,
-            );
-            focus_row = first;
-            cursor_ln = line_no;
-            cursor_col = col;
-        } else {
-            push_wrapped_statement(
-                &mut rows,
-                line_no,
-                Some(cue.ms),
-                tone,
-                &toks,
+                &blank,
+                body_depth,
                 code_w,
                 None,
-                false,
+                true,
                 0,
             );
+            let ln = line_no;
+            line_no += 1;
+            (ln, c)
         }
-        line_no += 1;
-    }
+        Some(ai) => {
+            // Render ONLY completed past cues (0..ai) — never upcoming cues (ci > ai).
+            for (ci, cue) in cues[..ai].iter().enumerate() {
+                let toks = code_tokens_for_lyric(&cue.text, ci, lang);
+                push_wrapped_statement(
+                    &mut rows,
+                    line_no,
+                    Some(cue.ms),
+                    RowTone::Past,
+                    &toks,
+                    body_depth,
+                    code_w,
+                    None,
+                    false,
+                    0,
+                );
+                line_no += 1;
+            }
 
-    if has_brace_close {
-        let close = vec![(Tok::Punct, "}".to_owned())];
-        push_wrapped_statement(
-            &mut rows,
-            line_no,
-            None,
-            RowTone::Header,
-            &close,
-            code_w,
-            None,
-            false,
-            0,
-        );
-    }
+            // Render active cue typing strictly from column 0.
+            let active_tone = if is_song_done {
+                RowTone::Past
+            } else {
+                RowTone::Active
+            };
+            let (_, col) = push_wrapped_cells(
+                &mut rows,
+                line_no,
+                Some(cues[ai].ms),
+                active_tone,
+                &active_cells,
+                code_w,
+                active_vis,
+                !is_song_done,
+                active_flash,
+            );
+            let mut ln = line_no;
+            let mut cur_col = col;
+            line_no += 1;
 
+            // Once the final lyric line finishes typing, close the function block cleanly.
+            if is_song_done {
+                let (close_toks, close_depth) = footer_line(title, lang);
+                let (_, c) = push_wrapped_statement(
+                    &mut rows,
+                    line_no,
+                    None,
+                    RowTone::Active,
+                    &close_toks,
+                    close_depth,
+                    code_w,
+                    None,
+                    true,
+                    0,
+                );
+                ln = line_no;
+                cur_col = c;
+                line_no += 1;
+            }
+            (ln, cur_col)
+        }
+    };
+
+    let typed_lines = line_no.saturating_sub(1);
     let view_h = body.height as usize;
-    let anchor = focus_row as isize + d.lyric_scroll;
-    let center = anchor.clamp(0, rows.len().saturating_sub(1) as isize) as usize;
-    let start = center
-        .saturating_sub(view_h / 2)
-        .min(rows.len().saturating_sub(view_h));
+    let max_start = rows.len().saturating_sub(view_h);
+    let start = (max_start as isize + d.lyric_scroll).clamp(0, max_start as isize) as usize;
 
     render_editor_rows(
         f,
@@ -1020,25 +1506,42 @@ pub fn draw_coding_synced(
         hits,
     );
 
-    if show_status {
-        let status_rect = Rect::new(area.x, body.bottom(), area.width, 1);
-        let (mode_tag, active_pill) = if !is_now_playing {
-            ("VIEW", false)
-        } else if !playing {
-            ("PAUSED", false)
-        } else if is_typing {
-            ("INSERT", true)
+    if output_h > 0 {
+        let summary_ms = if duration_ms > 0 {
+            duration_ms
         } else {
-            ("NORMAL", false)
+            cues.last().map_or(pos_ms, |c| c.ms)
+        };
+        draw_output_panel(
+            f,
+            output_rect,
+            lang,
+            &filename,
+            &completed_stdout,
+            is_song_done,
+            summary_ms,
+        );
+    }
+
+    if show_status {
+        let badge_kind = if !is_now_playing || active_idx.is_none() {
+            EditorBadge::Ready
+        } else if is_song_done {
+            EditorBadge::Done
+        } else if !playing {
+            EditorBadge::Paused
+        } else if is_typing {
+            EditorBadge::Insert
+        } else {
+            EditorBadge::Normal
         };
         draw_editor_status(
             f,
             status_rect,
-            mode_tag,
-            active_pill,
+            badge_kind,
             &filename,
             cursor_ln,
-            total_lines,
+            typed_lines,
             cursor_col,
             lang,
             None,
@@ -1064,8 +1567,8 @@ pub fn draw_coding_plain(f: &mut Frame, area: Rect, d: &Deck, lines: &[String]) 
         area.width,
         area.height.saturating_sub(u16::from(show_status)),
     );
-    let has_brace_close = matches!(lang, CodeLang::Rust | CodeLang::JavaScript);
-    let total_lines = 2 + lines.len() + usize::from(has_brace_close);
+    let body_depth = body_bracket_depth(lang);
+    let total_lines = 2 + lines.len() + 1;
     let gutter_digits = total_lines.max(10).to_string().len().max(2);
     let code_w = (body.width as usize)
         .saturating_sub(gutter_digits + 5)
@@ -1080,6 +1583,7 @@ pub fn draw_coding_plain(f: &mut Frame, area: Rect, d: &Deck, lines: &[String]) 
             None,
             RowTone::Header,
             &htoks,
+            0,
             code_w,
             None,
             false,
@@ -1099,6 +1603,7 @@ pub fn draw_coding_plain(f: &mut Frame, area: Rect, d: &Deck, lines: &[String]) 
             None,
             RowTone::PlainDoc,
             &toks,
+            body_depth,
             code_w,
             None,
             false,
@@ -1106,20 +1611,19 @@ pub fn draw_coding_plain(f: &mut Frame, area: Rect, d: &Deck, lines: &[String]) 
         );
         line_no += 1;
     }
-    if has_brace_close {
-        let close = vec![(Tok::Punct, "}".to_owned())];
-        push_wrapped_statement(
-            &mut rows,
-            line_no,
-            None,
-            RowTone::Header,
-            &close,
-            code_w,
-            None,
-            false,
-            0,
-        );
-    }
+    let (close_toks, close_depth) = footer_line(title, lang);
+    push_wrapped_statement(
+        &mut rows,
+        line_no,
+        None,
+        RowTone::Header,
+        &close_toks,
+        close_depth,
+        code_w,
+        None,
+        false,
+        0,
+    );
 
     let view_h = body.height as usize;
     let max_start = rows.len().saturating_sub(view_h);
@@ -1140,8 +1644,7 @@ pub fn draw_coding_plain(f: &mut Frame, area: Rect, d: &Deck, lines: &[String]) 
         draw_editor_status(
             f,
             status_rect,
-            "READONLY",
-            false,
+            EditorBadge::ReadOnly,
             &filename,
             start + 1,
             total_lines,
@@ -1631,10 +2134,43 @@ mod tests {
                     joined.contains("hello"),
                     "missing lyric text for {lang:?} variant {idx}: {joined}"
                 );
+                assert!(
+                    toks.iter().any(|(k, _)| *k == Tok::Quote),
+                    "expected separated Quote token for {lang:?} variant {idx}"
+                );
+                assert!(
+                    toks.iter().any(|(k, _)| *k == Tok::Escape),
+                    "expected Escape token for {lang:?} variant {idx}"
+                );
             }
             let interlude = code_tokens_for_lyric("   ", 0, lang);
             assert_eq!(interlude[0].0, Tok::Comment);
         }
+        // Rainbow brackets inside Rust nested `if playing { sing("hi (ok)"); }` skip string parens.
+        let nested = code_tokens_for_lyric("hi (ok)", 4, CodeLang::Rust);
+        let flat = flatten_tokens(&nested, body_bracket_depth(CodeLang::Rust));
+        let braces: Vec<(&str, Tok)> = flat
+            .iter()
+            .filter(|c| matches!(c.g.as_str(), "{" | "}" | "(" | ")"))
+            .map(|c| (c.g.as_str(), c.tok))
+            .collect();
+        assert_eq!(
+            braces,
+            vec![
+                ("{", Tok::Br1),
+                ("(", Tok::Br2),
+                ("(", Tok::Str),
+                (")", Tok::Str),
+                (")", Tok::Br2),
+                ("}", Tok::Br1),
+            ]
+        );
+        // Header `{` and footer `}` both map to `Br0`.
+        let (close_rs, depth_rs) = footer_line("Midnight Groove", CodeLang::Rust);
+        assert_eq!(flatten_tokens(&close_rs, depth_rs)[0].tok, Tok::Br0);
+        let (close_py, _) = footer_line("Midnight Groove", CodeLang::Python);
+        let py_close: String = close_py.iter().map(|(_, s)| s.as_str()).collect();
+        assert_eq!(py_close, "midnight_groove(\"live\")");
         assert_eq!(snake_ident("return home now", 1, "x"), "v_return");
         assert_eq!(camel_ident("every quiet note", 2, "x"), "everyQuiet");
         assert_eq!(
