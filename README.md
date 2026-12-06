@@ -14,7 +14,12 @@
   <img src="https://img.shields.io/badge/Rust-2024-1f1f1f?style=flat-square&labelColor=0e0e0e" alt="Rust 2024">
   <img src="https://img.shields.io/badge/binary-4.6%20MB-1f1f1f?style=flat-square&labelColor=0e0e0e" alt="Binary 4.6 MB">
   <img src="https://img.shields.io/badge/platform-Linux%20%7C%20Windows-1f1f1f?style=flat-square&labelColor=0e0e0e" alt="Linux and Windows">
+  <a href="https://github.com/zhilana/reloc-android"><img src="https://img.shields.io/badge/Android-reloc--android-1f1f1f?style=flat-square&labelColor=0e0e0e" alt="Reloc Android"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-1f1f1f?style=flat-square&labelColor=0e0e0e" alt="GPL-3.0 License"></a>
+</p>
+
+<p align="center">
+  <sub>Looking for the native Android app? Check out <a href="https://github.com/zhilana/reloc-android"><strong>zhilana/reloc-android</strong></a> (darkroom monochrome YouTube Music client + Prettier Coding lyrics, forked from <a href="https://github.com/kushagrasinghx/BitChord">BitChord</a>, GPL-3.0).</sub>
 </p>
 
 <p align="center">
@@ -41,7 +46,7 @@ Switch live between **Original**, **Coding** (*Rust / Python / JavaScript*), and
   <tr>
     <td width="50%" align="center">
       <strong>Coding Mode — Rust (<code>.rs</code>)</strong><br>
-      <sub>Types each lyric cue live from column <code>0</code> with <code>█</code> cursor, gutter line numbers, monochrome syntax shading, and <code>INSERT</code> / <code>NORMAL</code> statusline.</sub><br><br>
+      <sub>Starts blank with zero upcoming spoilers, types each cue live from column <code>0</code> with gutter line numbers, Prettier syntax colors on pure black background, and a live/end-of-song <code>OUTPUT</code> terminal drawer.</sub><br><br>
       <img src="assets/previews/lyrics-coding-rust.png" alt="Coding lyrics mode in Rust typing live from 0">
     </td>
     <td width="50%" align="center">
