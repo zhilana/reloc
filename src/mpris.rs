@@ -89,7 +89,11 @@ impl MprisState {
             art_url: now.and_then(|t| t.cover.clone()).unwrap_or_default(),
             length_us: (duration_secs * 1_000_000.0).round() as i64,
             position_us: (d.sound.elapsed.max(0.) * 1_000_000.0).round() as i64,
-            volume: (d.sound.volume.clamp(0, 100) as f64) / 100.0,
+            volume: if d.sound.muted {
+                0.0
+            } else {
+                (d.sound.volume.clamp(0, 100) as f64) / 100.0
+            },
             shuffle: d.shuffle,
             loop_status: match d.repeat {
                 Repeat::Off => "None",
@@ -507,7 +511,11 @@ mod imp {
                     now.map(|t| t.video_id.as_str()).unwrap_or(""),
                     (dur_secs * 1_000_000.0).round() as i64,
                     (deck.sound.elapsed.max(0.) * 1_000_000.0).round() as i64,
-                    (deck.sound.volume.clamp(0, 100) as f64) / 100.0,
+                    if deck.sound.muted {
+                        0.0
+                    } else {
+                        (deck.sound.volume.clamp(0, 100) as f64) / 100.0
+                    },
                     deck.shuffle,
                     loop_status,
                     !deck.queue.tracks.is_empty(),

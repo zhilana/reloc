@@ -91,7 +91,7 @@ impl Music {
                 Some(c) => (json!({"continuation":c.token}), None),
                 None => (first(), None),
             };
-            let page = self.authorized(|wire, _| wire.ytm(endpoint, body, None, next))?;
+            let page = self.authorized(|wire, _| wire.ytm(endpoint, body, YtmAuth::None, next))?;
             let Some(c) = parse(&page, cursor.is_some())? else {
                 return Ok(());
             };

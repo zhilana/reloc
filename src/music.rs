@@ -1,5 +1,6 @@
-//! Blocking YouTube Music catalog and verified Google device authorization.
-//! Unlock only after a private account probe succeeds with the user's bearer token.
+//! Blocking YouTube Music catalog with direct browser sign-in (cookie + SAPISIDHASH)
+//! and optional legacy Google OAuth device authorization.
+//! Unlock only after a private account probe succeeds.
 
 use chrono::Utc;
 use directories::BaseDirs;
@@ -16,7 +17,9 @@ use std::time::{Duration, Instant};
 use tempfile::NamedTempFile;
 
 mod albums;
+mod browser;
 mod extra;
+pub use browser::find_browser;
 pub use extra::{RadioContext, core_song_key, primary_artist_key, rank_radio};
 
 const SCOPE: &str = "https://www.googleapis.com/auth/youtube";
@@ -36,7 +39,7 @@ const BAD_CODE: MusicError = MusicError::Expired(
 const REFUSED: MusicError = MusicError::Expired(
     "YouTube Music refused account access. Check the account and OAuth permissions, then sign in again.",
 );
-const SETTINGS_LIMIT: u64 = 64 * 1024;
+const SETTINGS_LIMIT: u64 = 256 * 1024;
 
 type Result<T, E = MusicError> = std::result::Result<T, E>;
 
@@ -131,10 +134,74 @@ struct Grant {
     refresh: String,
     expires: Instant,
 }
+enum Auth {
+    Web(browser::WebSession),
+    OAuth {
+        client: Credentials,
+        grant: Grant,
+        data_api: bool,
+    },
+}
+
 struct Session {
-    client: Credentials,
-    grant: Grant,
-    data_api: bool,
+    auth: Auth,
+}
+
+impl Session {
+    fn oauth(client: Credentials, grant: Grant, data_api: bool) -> Self {
+        Self {
+            auth: Auth::OAuth {
+                client,
+                grant,
+                data_api,
+            },
+        }
+    }
+
+    fn web(web: browser::WebSession) -> Self {
+        Self {
+            auth: Auth::Web(web),
+        }
+    }
+
+    fn is_web(&self) -> bool {
+        matches!(self.auth, Auth::Web(_))
+    }
+
+    fn is_data_api(&self) -> bool {
+        matches!(self.auth, Auth::OAuth { data_api: true, .. })
+    }
+
+    fn set_data_api(&mut self) {
+        if let Auth::OAuth { data_api, .. } = &mut self.auth {
+            *data_api = true;
+        }
+    }
+
+    fn oauth_access(&self) -> Option<&str> {
+        match &self.auth {
+            Auth::OAuth { grant, .. } => Some(grant.access.as_str()),
+            Auth::Web(_) => None,
+        }
+    }
+
+    fn ytm_auth(&self) -> YtmAuth<'_> {
+        match &self.auth {
+            Auth::Web(web) => YtmAuth::Web(web),
+            Auth::OAuth { grant, .. } => YtmAuth::Bearer(&grant.access),
+        }
+    }
+}
+
+enum YtmAuth<'a> {
+    None,
+    Bearer(&'a str),
+    Web(&'a browser::WebSession),
+}
+
+struct YtmResponse {
+    value: Value,
+    set_cookies: Vec<String>,
 }
 
 pub struct Music {
@@ -149,6 +216,17 @@ impl Music {
             dir: BaseDirs::new().map(|d| d.config_dir().join("reloc")),
             wire: Wire::new(),
             session: None,
+        }
+    }
+
+    pub fn auth_label(&self) -> &'static str {
+        match self.session.as_ref().map(|s| &s.auth) {
+            Some(Auth::Web(_)) => "Browser cookie (web.json)",
+            Some(Auth::OAuth { data_api: true, .. }) => "OAuth (Data API v3)",
+            Some(Auth::OAuth {
+                data_api: false, ..
+            }) => "OAuth (WEB_REMIX)",
+            None => "Signed out",
         }
     }
 
@@ -191,8 +269,58 @@ impl Music {
         )
     }
 
+    fn save_web(&self, web: &browser::WebSession) -> Result<()> {
+        write_json(&self.dir()?.join("web.json"), &web.to_json()?)
+    }
+
+    fn remove_session_file(&self, name: &str) -> Result<()> {
+        match fs::remove_file(self.dir()?.join(name)) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+            Err(_) => Err(STORAGE),
+        }
+    }
+
+    pub fn login_browser(
+        &mut self,
+        on_status: impl FnMut(&str),
+        cancel: &AtomicBool,
+    ) -> Result<()> {
+        self.session = None;
+        check_cancel(cancel)?;
+        let web = browser::login_in_browser(on_status, cancel, |candidate| {
+            self.wire.verify_web(candidate)
+        })?;
+        check_cancel(cancel)?;
+        self.save_web(&web)?;
+        let _ = self.remove_session_file("oauth.json");
+        self.session = Some(Session::web(web));
+        Ok(())
+    }
+
+    pub fn login_cookie(&mut self, raw: &str) -> Result<()> {
+        self.session = None;
+        let mut web = browser::WebSession::from_cookie(raw)?;
+        self.wire.verify_web(&mut web)?;
+        self.save_web(&web)?;
+        let _ = self.remove_session_file("oauth.json");
+        self.session = Some(Session::web(web));
+        Ok(())
+    }
+
     pub fn restore(&mut self) -> Result<bool> {
         self.session = None;
+        if let Some(saved) = read_json(&self.dir()?.join("web.json"), true)? {
+            let mut web = browser::WebSession::from_json(&saved)?;
+            let prev_cookie = web.cookie.clone();
+            let prev_visitor = web.visitor_data.clone();
+            self.wire.verify_web(&mut web)?;
+            if web.cookie != prev_cookie || web.visitor_data != prev_visitor {
+                let _ = self.save_web(&web);
+            }
+            self.session = Some(Session::web(web));
+            return Ok(true);
+        }
         let Some(saved) = read_json(&self.dir()?.join("oauth.json"), true)? else {
             return Ok(false);
         };
@@ -216,11 +344,7 @@ impl Music {
             self.save_refresh(&client, &grant.refresh)?;
         }
         let data_api = self.wire.verify(&grant.access)?;
-        self.session = Some(Session {
-            client,
-            grant,
-            data_api,
-        });
+        self.session = Some(Session::oauth(client, grant, data_api));
         Ok(())
     }
 
@@ -306,39 +430,56 @@ impl Music {
         let data_api = self.wire.verify(&grant.access)?;
         check_cancel(cancel)?;
         self.save_refresh(&client, &grant.refresh)?;
-        self.session = Some(Session {
-            client,
-            grant,
-            data_api,
-        });
+        let _ = self.remove_session_file("web.json");
+        self.session = Some(Session::oauth(client, grant, data_api));
         Ok(())
     }
 
     pub fn logout(&mut self) -> Result<()> {
         self.session = None;
-        match fs::remove_file(self.dir()?.join("oauth.json")) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
-            Err(_) => Err(MusicError::Other(
-                "Locked, but could not remove oauth.json. Fix permissions and remove it before restarting.",
-            )),
+        let dir = self.dir()?;
+        let mut failed = false;
+        for file in ["web.json", "oauth.json"] {
+            match fs::remove_file(dir.join(file)) {
+                Ok(()) => (),
+                Err(e) if e.kind() == ErrorKind::NotFound => (),
+                Err(_) => failed = true,
+            }
+        }
+        if failed {
+            Err(MusicError::Other(
+                "Locked, but could not remove saved session file. Fix permissions and remove web.json/oauth.json before restarting.",
+            ))
+        } else {
+            Ok(())
         }
     }
 
     fn authorized<T>(&mut self, request: impl FnOnce(&Wire, &Session) -> Result<T>) -> Result<T> {
         let result = (|| {
-            let session = self.session.as_ref().ok_or(LOCKED)?;
-            if session
-                .grant
-                .expires
-                .saturating_duration_since(Instant::now())
-                <= Duration::from_secs(60)
-            {
-                let grant = self.wire.refresh(&session.client, &session.grant.refresh)?;
-                if grant.refresh != session.grant.refresh {
-                    self.save_refresh(&session.client, &grant.refresh)?;
+            let need_refresh = match &self.session.as_ref().ok_or(LOCKED)?.auth {
+                Auth::OAuth { grant, .. } => {
+                    grant.expires.saturating_duration_since(Instant::now())
+                        <= Duration::from_secs(60)
                 }
-                self.session.as_mut().ok_or(LOCKED)?.grant = grant;
+                Auth::Web(_) => false,
+            };
+            if need_refresh {
+                if let Some(Session {
+                    auth: Auth::OAuth { client, grant, .. },
+                }) = self.session.as_ref()
+                {
+                    let refreshed = self.wire.refresh(client, &grant.refresh)?;
+                    if refreshed.refresh != grant.refresh {
+                        self.save_refresh(client, &refreshed.refresh)?;
+                    }
+                    if let Some(Session {
+                        auth: Auth::OAuth { grant, .. },
+                    }) = self.session.as_mut()
+                    {
+                        *grant = refreshed;
+                    }
+                }
             }
             request(&self.wire, self.session.as_ref().ok_or(LOCKED)?)
         })();
@@ -348,17 +489,55 @@ impl Music {
         result
     }
 
+    fn absorb_web_updates(&mut self, resp: &YtmResponse) {
+        let mut updated = None;
+        if let Some(Session {
+            auth: Auth::Web(web),
+        }) = self.session.as_mut()
+        {
+            let mut changed = web.apply_set_cookies(resp.set_cookies.iter().map(String::as_str));
+            if web.visitor_data.is_none() {
+                if let Some(vd) = resp
+                    .value
+                    .pointer("/responseContext/visitorData")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && s.bytes().all(|b| (0x20..=0x7e).contains(&b)))
+                {
+                    web.visitor_data = Some(vd.to_owned());
+                    changed = true;
+                }
+            }
+            if changed {
+                updated = Some(web.clone());
+            }
+        }
+        if let Some(web) = updated {
+            let _ = self.save_web(&web);
+        }
+    }
+
     fn catalog(
         &mut self,
         endpoint: &'static str,
         body: Value,
         next: Option<&str>,
     ) -> Result<Value> {
-        self.authorized(|wire, session| wire.ytm(endpoint, body, Some(&session.grant.access), next))
+        let resp = self
+            .authorized(|wire, session| wire.ytm_raw(endpoint, body, session.ytm_auth(), next))?;
+        self.absorb_web_updates(&resp);
+        Ok(resp.value)
     }
 
     fn list(&mut self, query: Option<&str>) -> Result<Vec<Track>> {
-        if !self.session.as_ref().ok_or(LOCKED)?.data_api {
+        let session = self.session.as_ref().ok_or(LOCKED)?;
+        if session.is_web() {
+            return match query {
+                Some(q) => self.web_search(q),
+                None => self.web_library(),
+            };
+        }
+        if !session.is_data_api() {
             let result = match query {
                 Some(q) => self.web_search(q),
                 None => self.web_library(),
@@ -373,7 +552,7 @@ impl Music {
             ) {
                 return result;
             }
-            self.session.as_mut().ok_or(LOCKED)?.data_api = true;
+            self.session.as_mut().ok_or(LOCKED)?.set_data_api();
         }
         let mut tracks = Vec::new();
         let mut page = None::<String>;
@@ -396,7 +575,8 @@ impl Music {
                 if let Some(token) = page.as_deref() {
                     params.push(("pageToken", token));
                 }
-                wire.data(resource, &params, &session.grant.access)
+                let access = session.oauth_access().ok_or(LOCKED)?;
+                wire.data(resource, &params, access)
             })?;
             for item in result["items"].as_array().ok_or(PROTOCOL)? {
                 if query.is_none() && item["snippet"]["categoryId"] != "10" {
@@ -445,7 +625,18 @@ impl Music {
     }
 
     fn web_library(&mut self) -> Result<Vec<Track>> {
-        let browse = || json!({"browseId": "FEmusic_liked_videos"});
+        let is_web = self.session.as_ref().is_some_and(Session::is_web);
+        let mut tracks = self.web_browse_tracks("FEmusic_liked_videos")?;
+        if tracks.is_empty() && is_web {
+            if let Ok(liked) = self.web_browse_tracks("VLLM") {
+                tracks = liked;
+            }
+        }
+        Ok(tracks)
+    }
+
+    fn web_browse_tracks(&mut self, browse_id: &str) -> Result<Vec<Track>> {
+        let browse = || json!({"browseId": browse_id});
         let response = self.catalog("browse", browse(), None)?;
         let mut tracks = vec![];
         let mut next = first_page(&response, &mut tracks)?;
@@ -562,22 +753,79 @@ impl Wire {
     fn ytm(
         &self,
         endpoint: &'static str,
-        mut body: Value,
-        access: Option<&str>,
+        body: Value,
+        auth: YtmAuth<'_>,
         next: Option<&str>,
     ) -> Result<Value> {
+        self.ytm_raw(endpoint, body, auth, next).map(|r| r.value)
+    }
+
+    fn ytm_raw(
+        &self,
+        endpoint: &'static str,
+        mut body: Value,
+        auth: YtmAuth<'_>,
+        next: Option<&str>,
+    ) -> Result<YtmResponse> {
         let now = Utc::now();
-        body["context"] = json!({"client":{"clientName":"WEB_REMIX", "clientVersion":now.format("1.%Y%m%d.01.00").to_string(), "hl":"en"}, "user":{}});
+        let default_version = now.format("1.%Y%m%d.01.00").to_string();
+        let version = match auth {
+            YtmAuth::Web(web) => web.client_version.as_deref().unwrap_or(&default_version),
+            _ => &default_version,
+        };
+        let mut client_ctx = json!({
+            "clientName": "WEB_REMIX",
+            "clientVersion": version,
+            "hl": "en",
+        });
+        let mut user_ctx = json!({});
+        if let YtmAuth::Web(web) = auth {
+            if let Some(vd) = &web.visitor_data {
+                client_ctx["visitorData"] = json!(vd);
+            }
+            user_ctx["lockedSafetyMode"] = json!(false);
+            if let Some(ds) = &web.data_sync_id {
+                user_ctx["onBehalfOfUser"] = json!(ds);
+            }
+            body["context"] = json!({
+                "client": client_ctx,
+                "user": user_ctx,
+                "request": {"useSsl": true},
+            });
+        } else {
+            body["context"] = json!({"client": client_ctx, "user": user_ctx});
+        }
         let mut req = self
             .client
             .as_ref()
             .map_err(|e| *e)?
             .post(format!("{}/{endpoint}?alt=json", self.music_base))
-            .header("Origin", "https://music.youtube.com")
-            .header("X-Origin", "https://music.youtube.com")
+            .header("Origin", browser::MUSIC_ORIGIN)
+            .header("X-Origin", browser::MUSIC_ORIGIN)
             .header("X-Goog-Request-Time", now.timestamp().to_string());
-        if let Some(access) = access {
-            req = req.bearer_auth(access);
+        let is_authenticated = !matches!(auth, YtmAuth::None);
+        match auth {
+            YtmAuth::None => (),
+            YtmAuth::Bearer(access) => {
+                req = req.bearer_auth(access);
+            }
+            YtmAuth::Web(web) => {
+                let sapisid_auth = web.authorization(now.timestamp()).ok_or(REFUSED)?;
+                req = req
+                    .header("User-Agent", browser::BROWSER_USER_AGENT)
+                    .header("Referer", format!("{}/", browser::MUSIC_ORIGIN))
+                    .header("X-YouTube-Client-Name", browser::WEB_REMIX_CLIENT_ID)
+                    .header("X-YouTube-Client-Version", version)
+                    .header("X-Goog-AuthUser", &web.auth_user)
+                    .header("Cookie", &web.cookie)
+                    .header("Authorization", sapisid_auth);
+                if let Some(page_id) = &web.page_id {
+                    req = req.header("X-Goog-PageId", page_id);
+                }
+                if let Some(vd) = &web.visitor_data {
+                    req = req.header("X-Goog-Visitor-Id", vd);
+                }
+            }
         }
         if let Some(next) = next {
             req = req.query(&[("ctoken", next), ("continuation", next)]);
@@ -585,7 +833,7 @@ impl Wire {
         let res = req.json(&body).send().map_err(|_| NETWORK)?;
         // Public release discovery is gated locally, not an identity probe.
         // Its rejection must not revoke a verified private session.
-        if access.is_none() && res.status().as_u16() == 401 {
+        if !is_authenticated && res.status().as_u16() == 401 {
             return Err(MusicError::Other(
                 "YouTube Music declined the public catalog request.",
             ));
@@ -593,8 +841,17 @@ impl Wire {
         if !res.status().is_success() {
             return Err(http_error(endpoint, res));
         }
+        let set_cookies: Vec<String> = if matches!(auth, YtmAuth::Web(_)) {
+            res.headers()
+                .get_all("set-cookie")
+                .iter()
+                .filter_map(|v| v.to_str().ok().map(str::to_owned))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let value = response_json(res, 16 * 1024 * 1024)?;
-        if access.is_some()
+        if is_authenticated
             && (matches!(
                 value.pointer("/error/code").and_then(Value::as_u64),
                 Some(401 | 403)
@@ -608,7 +865,7 @@ impl Wire {
         if value.get("error").is_some() {
             return Err(PROTOCOL);
         }
-        Ok(value)
+        Ok(YtmResponse { value, set_cookies })
     }
 
     fn data_post(
@@ -649,8 +906,35 @@ impl Wire {
         response_json(res, 16 * 1024 * 1024)
     }
 
+    fn verify_web(&self, web: &mut browser::WebSession) -> Result<()> {
+        let resp = self.ytm_raw("account/account_menu", json!({}), YtmAuth::Web(web), None)?;
+        if !account_menu_verified(&resp.value) {
+            return Err(MusicError::Expired(
+                "Browser session expired or not signed in to YouTube Music. Press Enter to sign in again.",
+            ));
+        }
+        let _ = web.apply_set_cookies(resp.set_cookies.iter().map(String::as_str));
+        if web.visitor_data.is_none() {
+            if let Some(vd) = resp
+                .value
+                .pointer("/responseContext/visitorData")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && s.bytes().all(|b| (0x20..=0x7e).contains(&b)))
+            {
+                web.visitor_data = Some(vd.to_owned());
+            }
+        }
+        Ok(())
+    }
+
     fn verify(&self, access: &str) -> Result<bool> {
-        let value = match self.ytm("account/account_menu", json!({}), Some(access), None) {
+        let value = match self.ytm(
+            "account/account_menu",
+            json!({}),
+            YtmAuth::Bearer(access),
+            None,
+        ) {
             Ok(v) => v,
             Err(MusicError::Http {
                 status: 400,
@@ -672,11 +956,7 @@ impl Wire {
             }
             Err(e) => return Err(e),
         };
-        let verified = value["actions"].as_array().is_some_and(|actions| actions.iter().any(|action| {
-            action.pointer("/openPopupAction/popup/multiPageMenuRenderer/header/activeAccountHeaderRenderer/accountName/runs/0/text")
-                .and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty())
-        }));
-        if verified {
+        if account_menu_verified(&value) {
             Ok(false)
         } else {
             Err(MusicError::Expired(
@@ -684,6 +964,17 @@ impl Wire {
             ))
         }
     }
+}
+
+fn account_menu_verified(value: &Value) -> bool {
+    value["actions"].as_array().is_some_and(|actions| {
+        actions.iter().any(|action| {
+            action
+                .pointer("/openPopupAction/popup/multiPageMenuRenderer/header/activeAccountHeaderRenderer/accountName/runs/0/text")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+        })
+    })
 }
 
 fn http_error(endpoint: &'static str, res: Response) -> MusicError {
@@ -1340,10 +1631,23 @@ fn sections(node: &Value, tracks: &mut Vec<Track>) -> Result<Option<Cursor>> {
     let Some(items) = node.as_array() else {
         return Err(PROTOCOL);
     };
+    let has_playlist_shelf = items
+        .iter()
+        .any(|item| item.get("musicPlaylistShelfRenderer").is_some());
     let mut next = None;
     for item in items {
-        if let Some(shelf) = item.get("musicShelfRenderer") {
+        if let Some(shelf) = item.get("musicPlaylistShelfRenderer") {
             next = shelf_page(shelf, tracks, None)?.or(next);
+        } else if let Some(shelf) = item.get("musicShelfRenderer") {
+            // Skip trailing "Suggestions" shelf on playlist pages (matches reloc-android).
+            let is_suggestions = has_playlist_shelf
+                && shelf
+                    .pointer("/title/runs")
+                    .and_then(Value::as_array)
+                    .is_some_and(|runs| run_text(runs).eq_ignore_ascii_case("Suggestions"));
+            if !is_suggestions {
+                next = shelf_page(shelf, tracks, None)?.or(next);
+            }
         } else if let Some(inner) = item.pointer("/itemSectionRenderer/contents") {
             next = sections(inner, tracks)?.or(next);
         }
@@ -1354,6 +1658,11 @@ fn sections(node: &Value, tracks: &mut Vec<Track>) -> Result<Option<Cursor>> {
 fn first_page(value: &Value, tracks: &mut Vec<Track>) -> Result<Option<Cursor>> {
     let content = value.get("contents").ok_or(PROTOCOL)?;
     if let Some(section) = content.pointer("/sectionListRenderer/contents") {
+        return sections(section, tracks);
+    }
+    if let Some(section) = content
+        .pointer("/twoColumnBrowseResultsRenderer/secondaryContents/sectionListRenderer/contents")
+    {
         return sections(section, tracks);
     }
     if let Some(tabs) = content.get("tabbedSearchResultsRenderer") {
@@ -1857,5 +2166,149 @@ mod tests {
         let cancel = AtomicBool::new(true);
         assert!(music.login(|_, _| panic!("cancelled"), &cancel).is_err());
         assert!(music.library().unwrap_err().is_expired());
+    }
+
+    #[test]
+    fn web_cookie_session_signs_sapisidhash_rotates_cookies_and_cleans_up_on_logout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut music = Music::new();
+        music.dir = Some(tmp.path().join("reloc"));
+        // Seed an existing client.json and stale oauth.json to prove logout keeps client.json
+        // and web login removes stale oauth.json.
+        let dir = music.dir().unwrap().to_path_buf();
+        write_json(
+            &dir.join("client.json"),
+            &json!({"client_id": client().id, "client_secret": client().secret}),
+        )
+        .unwrap();
+        write_json(
+            &dir.join("oauth.json"),
+            &json!({"client_id": client().id, "refresh_token": "old-oauth"}),
+        )
+        .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        music.wire.music_base = base;
+        music.wire.client = Ok(Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap());
+        let account = json!({
+            "responseContext": {"visitorData": "Cgt2aXNpdG9yMTIz"},
+            "actions": [{"openPopupAction": {"popup": {"multiPageMenuRenderer": {"header": {
+                "activeAccountHeaderRenderer": {"accountName": {"runs": [{"text": "DirectListener"}]}}
+            }}}}}]
+        });
+        let playlist_page = json!({
+            "contents": {"twoColumnBrowseResultsRenderer": {"secondaryContents": {"sectionListRenderer": {
+                "contents": [
+                    {"musicPlaylistShelfRenderer": {"contents": [row()]}},
+                    {"musicShelfRenderer": {"title": {"runs": [{"text": "Suggestions"}]}, "contents": [row()]}}
+                ]
+            }}}}
+        });
+        let replies = vec![
+            (
+                "account/account_menu",
+                200u16,
+                Some("Set-Cookie: __Secure-3PSIDTS=rotated-ts; Path=/; Secure\r\n"),
+                account.clone(),
+            ),
+            ("account/account_menu", 200u16, None, account),
+            ("browse", 200u16, None, playlist_page),
+            (
+                "next",
+                200u16,
+                None,
+                json!({"playerOverlays": {"likeButtonRenderer": {"likeStatus": "LIKE"}}}),
+            ),
+            ("like/removelike", 200u16, None, json!({"actions": []})),
+        ];
+        let server = std::thread::spawn(move || {
+            for (idx, (endpoint, status, extra_hdr, body_val)) in replies.into_iter().enumerate() {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut reader = BufReader::new(&stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert!(line.starts_with(&format!("POST /{endpoint}")), "{line}");
+                let mut size = 0usize;
+                let mut has_sapisidhash = false;
+                let mut cookie_hdr = String::new();
+                let mut client_name = String::new();
+                loop {
+                    line.clear();
+                    assert!(reader.read_line(&mut line).unwrap() > 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.eq_ignore_ascii_case("content-length") {
+                            size = v.trim().parse().unwrap();
+                        } else if k.eq_ignore_ascii_case("authorization") {
+                            has_sapisidhash = v.trim().starts_with("SAPISIDHASH ");
+                        } else if k.eq_ignore_ascii_case("cookie") {
+                            cookie_hdr = v.trim().to_owned();
+                        } else if k.eq_ignore_ascii_case("x-youtube-client-name") {
+                            client_name = v.trim().to_owned();
+                        }
+                    }
+                }
+                let mut req_body = vec![0u8; size];
+                reader.read_exact(&mut req_body).unwrap();
+                assert!(has_sapisidhash, "expected SAPISIDHASH on {endpoint}");
+                assert_eq!(client_name, "67");
+                if idx >= 1 {
+                    assert!(cookie_hdr.contains("__Secure-3PSIDTS=rotated-ts"));
+                }
+                let body = body_val.to_string();
+                let extra = extra_hdr.unwrap_or("");
+                write!(
+                    stream,
+                    "HTTP/1.1 {status} OK\r\n{extra}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+
+        music
+            .login_cookie("curl 'https://music.youtube.com/' -H 'cookie: SAPISID=test-sid; SID=s1'")
+            .unwrap();
+        assert!(dir.join("web.json").exists());
+        assert!(!dir.join("oauth.json").exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                dir.join("web.json")
+                    .metadata()
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
+        // Restore picks up persisted web.json including rotated Set-Cookie & visitorData.
+        assert!(music.restore().unwrap());
+        let pl = Playlist {
+            id: "PL123".into(),
+            title: "Mix".into(),
+            count: None,
+            cover: None,
+        };
+        let tracks = music.playlist_tracks(&pl).unwrap();
+        assert_eq!(tracks.len(), 1, "Suggestions shelf must be skipped");
+        assert!(music.like_state("abc_def-123").unwrap());
+        music.set_like("abc_def-123", false).unwrap();
+        music.logout().unwrap();
+        assert!(!dir.join("web.json").exists());
+        assert!(dir.join("client.json").exists());
+        server.join().unwrap();
     }
 }

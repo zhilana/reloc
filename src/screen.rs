@@ -1,6 +1,6 @@
 use crate::{
     audio::State,
-    deck::{Deck, Input, Page, Scope},
+    deck::{Deck, Input, Page, SETTING_ITEMS, Scope},
     lyrics::{self, Cue, Lyrics},
     media::Media,
     sleeve,
@@ -42,6 +42,8 @@ pub enum Action {
     Lyrics,
     Zen,
     Help,
+    Settings,
+    Setting(usize, i8),
     Back,
     Search(Option<Scope>),
     Item(usize),
@@ -52,6 +54,8 @@ pub enum Action {
     SeekBar,
     VolDown,
     VolUp,
+    VolMute,
+    VolBar,
     ToggleLike,
     ToggleShuffle,
     CycleRepeat,
@@ -61,6 +65,12 @@ pub enum Action {
     SetCodeLang(CodeLang),
     CycleCodeLang,
     Retry,
+    SignInBrowser,
+    PasteCookie,
+    SignInOAuth,
+    ImportClient,
+    OpenVerifyUrl,
+    CancelAuth,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -458,25 +468,38 @@ fn draw_header(f: &mut Frame, area: Rect, d: &Deck, hits: &mut Vec<Hit>) {
     let tabs: [(&str, bool, Action); 5] = [
         (
             "Library",
-            !d.lyrics_open && !d.help && matches!(d.page, Page::Library | Page::Search),
+            !d.lyrics_open
+                && !d.help
+                && !d.settings
+                && matches!(d.page, Page::Library | Page::Search),
             Action::Library,
         ),
         (
             "Albums",
-            !d.lyrics_open && !d.help && matches!(d.page, Page::Albums | Page::Release),
+            !d.lyrics_open
+                && !d.help
+                && !d.settings
+                && matches!(d.page, Page::Albums | Page::Release),
             Action::Albums,
         ),
         (
             "Playlists",
-            !d.lyrics_open && !d.help && matches!(d.page, Page::Playlists | Page::Playlist),
+            !d.lyrics_open
+                && !d.help
+                && !d.settings
+                && matches!(d.page, Page::Playlists | Page::Playlist),
             Action::Playlists,
         ),
         (
             queue_lbl.as_str(),
-            !d.lyrics_open && !d.help && d.page == Page::Queue,
+            !d.lyrics_open && !d.help && !d.settings && d.page == Page::Queue,
             Action::Queue,
         ),
-        ("Lyrics", d.lyrics_open && !d.help, Action::Lyrics),
+        (
+            "Lyrics",
+            d.lyrics_open && !d.help && !d.settings,
+            Action::Lyrics,
+        ),
     ];
 
     for (label, active, action) in tabs {
@@ -496,8 +519,14 @@ fn draw_header(f: &mut Frame, area: Rect, d: &Deck, hits: &mut Vec<Hit>) {
         x += tw + 1;
     }
 
-    // Minimal `Zen` + `?` triggers on the far right.
+    // Minimal `Zen` + `Settings` + `?` triggers on the far right.
     let help_w = 3u16;
+    let set_label = if area.width >= 94 {
+        " Settings "
+    } else {
+        " Set "
+    };
+    let set_w = set_label.width() as u16;
     let zen_w = 5u16;
     if area.right() > x + help_w + 1 {
         let hr = Rect::new(area.right() - help_w - 1, area.y, help_w, 1);
@@ -508,9 +537,22 @@ fn draw_header(f: &mut Frame, area: Rect, d: &Deck, hits: &mut Vec<Hit>) {
         };
         f.render_widget(Paragraph::new(" ? ").style(hstyle), hr);
         push_hit(hits, hr, Action::Help);
+        let mut right_edge = hr.x;
 
-        if area.right() > x + help_w + zen_w + 2 {
-            let zr = Rect::new(hr.x - zen_w - 1, area.y, zen_w, 1);
+        if right_edge > x + set_w + 1 {
+            let sr = Rect::new(right_edge - set_w - 1, area.y, set_w, 1);
+            let sstyle = if d.settings {
+                pill_active()
+            } else {
+                fg(ASH).bg(VOID)
+            };
+            f.render_widget(Paragraph::new(set_label).style(sstyle), sr);
+            push_hit(hits, sr, Action::Settings);
+            right_edge = sr.x;
+        }
+
+        if right_edge > x + zen_w + 1 {
+            let zr = Rect::new(right_edge - zen_w - 1, area.y, zen_w, 1);
             f.render_widget(Paragraph::new(" Zen ").style(fg(ASH).bg(VOID)), zr);
             push_hit(hits, zr, Action::Zen);
         }
@@ -605,7 +647,7 @@ fn draw_search_bar(f: &mut Frame, area: Rect, d: &Deck, hits: &mut Vec<Hit>) {
     }
 }
 
-fn draw_gate(f: &mut Frame, area: Rect, d: &Deck) {
+fn draw_gate(f: &mut Frame, area: Rect, d: &Deck, hits: &mut Vec<Hit>) {
     let show_logo = area.height >= 16 && area.width >= 50;
     let logo_h = if show_logo { 9 } else { 0 };
     let div_h = u16::from(show_logo);
@@ -667,6 +709,7 @@ fn draw_gate(f: &mut Frame, area: Rect, d: &Deck) {
     }
 
     let mut lines = Vec::new();
+    let mut row_cursor = pad.y;
     if let Some((url, code)) = &d.code {
         lines.push(Line::styled("Google Device Verification", bold(WHITE)));
         lines.push(Line::default());
@@ -677,6 +720,23 @@ fn draw_gate(f: &mut Frame, area: Rect, d: &Deck) {
         lines.push(Line::default());
         lines.push(Line::styled(url.as_str(), fg(SILVER)));
         lines.push(Line::default());
+        let btn_y = pad.y + lines.len() as u16;
+        if btn_y < pad.bottom() {
+            let open_w = 17u16.min(pad.width);
+            push_hit(
+                hits,
+                Rect::new(pad.x, btn_y, open_w, 1),
+                Action::OpenVerifyUrl,
+            );
+            if pad.width > 19 {
+                let cancel_w = 12u16.min(pad.width - 19);
+                push_hit(
+                    hits,
+                    Rect::new(pad.x + 19, btn_y, cancel_w, 1),
+                    Action::CancelAuth,
+                );
+            }
+        }
         lines.push(Line::from(vec![
             Span::styled(" B ", pill_subtle()),
             Span::styled(" Open browser   ", fg(SILVER)),
@@ -692,33 +752,99 @@ fn draw_gate(f: &mut Frame, area: Rect, d: &Deck) {
             false,
             true,
         )));
-        lines.push(Line::styled(
-            "Connect your account to access your library, albums, playlists, lyrics, and audio.",
-            fg(DIM),
-        ));
+        lines.push(Line::styled("Direct login — no JSON needed.", fg(DIM)));
         lines.push(Line::default());
+        row_cursor = pad.y + 3;
         if !d.busy {
+            let browser_label = match d.browser_name.as_deref() {
+                Some(name) => format!("  Sign in with {name}"),
+                None => "  Sign in with browser".into(),
+            };
+            if row_cursor < pad.bottom() {
+                let hit_w = (7 + browser_label.width() as u16).min(pad.width);
+                push_hit(
+                    hits,
+                    Rect::new(pad.x, row_cursor, hit_w, 1),
+                    Action::SignInBrowser,
+                );
+            }
             lines.push(Line::from(vec![
                 Span::styled(" Enter ", pill_active()),
-                Span::styled("  Connect account", bold(INK)),
+                Span::styled(browser_label, bold(INK)),
             ]));
             lines.push(Line::default());
+            let cookie_y = row_cursor + 2;
+            if cookie_y < pad.bottom() {
+                push_hit(
+                    hits,
+                    Rect::new(pad.x, cookie_y, pad.width.min(34), 1),
+                    Action::PasteCookie,
+                );
+            }
             lines.push(Line::from(vec![
-                Span::styled("   I   ", pill_subtle()),
-                Span::styled("  Import OAuth client JSON", fg(SILVER)),
+                Span::styled("   C   ", pill_subtle()),
+                Span::styled("  Paste cookie / cURL", fg(SILVER)),
+                Span::styled("  (manual / SSH)", fg(ASH)),
             ]));
-            if pad.height >= 10 {
+            if pad.height >= 9 {
                 lines.push(Line::default());
-                lines.push(Line::styled(
-                    "Requires YouTube Data API v3 + TVs & Limited Input OAuth client.",
-                    fg(ASH),
-                ));
+                let legacy_y = row_cursor + 4;
+                if legacy_y < pad.bottom() {
+                    push_hit(
+                        hits,
+                        Rect::new(pad.x, legacy_y, pad.width.min(18), 1),
+                        Action::SignInOAuth,
+                    );
+                    if pad.width > 20 {
+                        push_hit(
+                            hits,
+                            Rect::new(pad.x + 20, legacy_y, (pad.width - 20).min(17), 1),
+                            Action::ImportClient,
+                        );
+                    }
+                }
+                lines.push(Line::from(vec![
+                    Span::styled(" O ", pill_subtle()),
+                    Span::styled(" OAuth device    ", fg(DIM)),
+                    Span::styled(" I ", pill_subtle()),
+                    Span::styled(" Import JSON", fg(DIM)),
+                ]));
+            }
+            if pad.height >= 12 {
+                lines.push(Line::default());
+                let note = match d.browser_name.as_deref() {
+                    Some(name) => format!("Opens an isolated {name} window (wiped after sign-in)."),
+                    None => "No supported browser found — set RELOC_BROWSER or press C.".into(),
+                };
+                lines.push(Line::styled(note, fg(ASH)));
             }
         } else {
             let spin = SPINNER[d.frame % 4];
-            lines.push(Line::styled(format!("{spin} Connecting..."), fg(SILVER)));
+            let label = if d.browser_auth {
+                let who = d.browser_name.as_deref().unwrap_or("browser");
+                format!("{spin} Waiting for Google sign-in in {who}...")
+            } else {
+                format!("{spin} Connecting...")
+            };
+            lines.push(Line::styled(label, bold(SILVER)));
+            if d.browser_auth {
+                lines.push(Line::default());
+                let cancel_y = row_cursor + 2;
+                if cancel_y < pad.bottom() {
+                    push_hit(
+                        hits,
+                        Rect::new(pad.x, cancel_y, pad.width.min(14), 1),
+                        Action::CancelAuth,
+                    );
+                }
+                lines.push(Line::from(vec![
+                    Span::styled(" Esc ", pill_subtle()),
+                    Span::styled(" Cancel", fg(SILVER)),
+                ]));
+            }
         }
     }
+    let _ = row_cursor;
     f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), pad);
 }
 
@@ -2153,9 +2279,11 @@ fn draw_zen(
     } else {
         draw_stage(f, stage, stage, d, m, hits, disc_hit);
     }
-    sleeve::draw_sparkles(f, stage, d.frame, VOID, d.audio_energy());
+    if d.sparkles {
+        sleeve::draw_sparkles(f, stage, d.frame, VOID, d.audio_energy());
+    }
 
-    // Minimal floating seekbar.
+    // Minimal floating seekbar + inline monochrome volume slider.
     let bar_zone = sections[1];
     let pad = Rect::new(
         bar_zone.x + 3.min(bar_zone.width / 4),
@@ -2164,18 +2292,27 @@ fn draw_zen(
         1,
     );
     if !pad.is_empty() {
+        let show_zen_vol = pad.width >= 58;
+        let vol_w = if show_zen_vol { 15u16 } else { 0 };
+        let seek_pad = Rect::new(
+            pad.x,
+            pad.y,
+            pad.width
+                .saturating_sub(if show_zen_vol { vol_w + 3 } else { 0 }),
+            1,
+        );
         let st = &d.sound;
         let left_t = format!("{:>4}", clock(st.elapsed));
         let right_t = format!("{:>4}", clock(st.duration));
         let lw = left_t.width() as u16;
         let rw = right_t.width() as u16;
-        let track_w = pad.width.saturating_sub(lw + rw + 4);
+        let track_w = seek_pad.width.saturating_sub(lw + rw + 4);
         f.render_widget(
             Paragraph::new(left_t).style(fg(DIM)),
-            Rect::new(pad.x, pad.y, lw.min(pad.width), 1),
+            Rect::new(seek_pad.x, seek_pad.y, lw.min(seek_pad.width), 1),
         );
         if track_w >= 4 {
-            let bar_rect = Rect::new(pad.x + lw + 2, pad.y, track_w, 1);
+            let bar_rect = Rect::new(seek_pad.x + lw + 2, seek_pad.y, track_w, 1);
             let ratio = if st.duration > 0. {
                 (st.elapsed / st.duration).clamp(0., 1.)
             } else {
@@ -2193,22 +2330,30 @@ fn draw_zen(
             f.render_widget(Paragraph::new(line), bar_rect);
             push_hit(hits, bar_rect, Action::SeekBar);
         }
-        if pad.width > lw + rw {
+        if seek_pad.width > lw + rw {
             f.render_widget(
                 Paragraph::new(right_t)
                     .alignment(Alignment::Right)
                     .style(fg(ASH)),
-                Rect::new(pad.right() - rw, pad.y, rw, 1),
+                Rect::new(seek_pad.right() - rw, seek_pad.y, rw, 1),
             );
         }
+        if show_zen_vol {
+            let vol_rect = Rect::new(pad.right() - vol_w, pad.y, vol_w, 1);
+            draw_volume_widget(f, vol_rect, d, VOID, hits);
+        }
+    }
+
+    if d.vol_hud_active() {
+        draw_volume_hud(f, stage, d);
     }
 
     let hint = if !d.status.is_empty() {
         d.status.as_str()
     } else if d.lyric_mode == LyricMode::Coding {
-        "Esc exit zen  ·  T lyric style  ·  E code lang  ·  V art  ·  [ / ] sync"
+        "Esc exit zen  ·  T lyric style  ·  E code lang  ·  + / - vol  ·  X mute"
     } else {
-        "Esc exit zen  ·  Space play  ·  T lyric style  ·  V art  ·  [ / ] sync"
+        "Esc exit zen  ·  Space play  ·  T lyric style  ·  + / - vol  ·  X mute"
     };
     f.render_widget(
         Paragraph::new(clip(hint, sections[2].width.saturating_sub(4) as usize))
@@ -2547,7 +2692,15 @@ fn draw_transport(f: &mut Frame, area: Rect, d: &Deck, hits: &mut Vec<Hit>) {
     let show_vol = top.width >= 34;
     let modes_w = if show_modes { 14u16 } else { 0 };
     let ctrl_w = if show_controls { 13u16 } else { 0 };
-    let vol_w = if show_vol { 11u16 } else { 0 };
+    let vol_w = if !show_vol {
+        0
+    } else if top.width >= 94 {
+        20
+    } else if top.width >= 68 {
+        15
+    } else {
+        12
+    };
     let right_w = modes_w + ctrl_w + vol_w;
 
     let info_x = top.x + bw + 2;
@@ -2644,19 +2797,8 @@ fn draw_transport(f: &mut Frame, area: Rect, d: &Deck, hits: &mut Vec<Hit>) {
     }
 
     if show_vol {
-        let vdown = Rect::new(rx, top.y, 2, 1);
-        let vmid = Rect::new(rx + 2, top.y, 7, 1);
-        let vup = Rect::new(rx + 9, top.y, 2, 1);
-        f.render_widget(Paragraph::new(" -").style(fg(ASH).bg(SURFACE)), vdown);
-        f.render_widget(
-            Paragraph::new(format!(" {:>3}% ", st.volume))
-                .alignment(Alignment::Center)
-                .style(fg(DIM).bg(SURFACE)),
-            vmid,
-        );
-        f.render_widget(Paragraph::new("+ ").style(fg(ASH).bg(SURFACE)), vup);
-        push_hit(hits, vdown, Action::VolDown);
-        push_hit(hits, vup, Action::VolUp);
+        let vol_rect = Rect::new(rx, top.y, vol_w, 1);
+        draw_volume_widget(f, vol_rect, d, SURFACE, hits);
     }
 
     if dock.height >= 2 {
@@ -2700,6 +2842,198 @@ fn draw_transport(f: &mut Frame, area: Rect, d: &Deck, hits: &mut Vec<Hit>) {
     }
 }
 
+fn draw_volume_bar_spans(
+    volume: i32,
+    muted: bool,
+    width: usize,
+    bg: Color,
+    bright: bool,
+) -> Vec<Span<'static>> {
+    if width == 0 {
+        return Vec::new();
+    }
+    if muted {
+        return vec![Span::styled("─".repeat(width), fg(HAIRLINE).bg(bg))];
+    }
+    let ratio = (volume.clamp(0, 100) as f64) / 100.0;
+    let pos = (ratio * (width.saturating_sub(1)) as f64).round() as usize;
+    let done = "━".repeat(pos);
+    let rest = "─".repeat(width.saturating_sub(pos + 1));
+    let done_style = if bright {
+        bold(WHITE).bg(bg)
+    } else {
+        fg(SILVER).bg(bg)
+    };
+    let knob_style = if volume == 0 {
+        fg(DIM).bg(bg)
+    } else {
+        bold(WHITE).bg(bg)
+    };
+    vec![
+        Span::styled(done, done_style),
+        Span::styled("●", knob_style),
+        Span::styled(rest, fg(HAIRLINE).bg(bg)),
+    ]
+}
+
+fn draw_volume_widget(f: &mut Frame, area: Rect, d: &Deck, bg: Color, hits: &mut Vec<Hit>) {
+    if area.width < 12 || area.height == 0 {
+        return;
+    }
+    let st = &d.sound;
+    let muted = st.muted;
+    let active = d.vol_hud_active();
+    let lbl_style = if muted {
+        fg(ASH).bg(bg)
+    } else if active {
+        bold(WHITE).bg(bg)
+    } else {
+        fg(SILVER).bg(bg)
+    };
+    let pct_text = if muted {
+        "MUTE".to_owned()
+    } else {
+        format!("{:>3}%", st.volume.clamp(0, 100))
+    };
+    let pct_style = if muted {
+        bold(DIM).bg(bg)
+    } else if active {
+        bold(WHITE).bg(bg)
+    } else {
+        fg(INK).bg(bg)
+    };
+
+    if area.width >= 20 {
+        // Wide: `VOL - ━━━━━●─ +  80%`
+        let lbl_r = Rect::new(area.x, area.y, 3, 1);
+        let down_r = Rect::new(area.x + 4, area.y, 1, 1);
+        let bar_w = area.width.saturating_sub(13);
+        let bar_r = Rect::new(area.x + 6, area.y, bar_w, 1);
+        let up_r = Rect::new(bar_r.right() + 1, area.y, 1, 1);
+        let pct_r = Rect::new(area.right().saturating_sub(4), area.y, 4, 1);
+
+        f.render_widget(Paragraph::new("VOL").style(lbl_style), lbl_r);
+        f.render_widget(Paragraph::new("-").style(fg(DIM).bg(bg)), down_r);
+        f.render_widget(
+            Paragraph::new(Line::from(draw_volume_bar_spans(
+                st.volume,
+                muted,
+                bar_w as usize,
+                bg,
+                active,
+            ))),
+            bar_r,
+        );
+        f.render_widget(Paragraph::new("+").style(fg(DIM).bg(bg)), up_r);
+        f.render_widget(Paragraph::new(pct_text).style(pct_style), pct_r);
+
+        push_hit(hits, lbl_r, Action::VolMute);
+        push_hit(hits, down_r, Action::VolDown);
+        push_hit(hits, bar_r, Action::VolBar);
+        push_hit(hits, up_r, Action::VolUp);
+        push_hit(hits, pct_r, Action::VolMute);
+    } else if area.width >= 15 {
+        // Medium / Zen: `VOL ━━━━●─  80%`
+        let lbl_r = Rect::new(area.x, area.y, 3, 1);
+        let bar_w = area.width.saturating_sub(9);
+        let bar_r = Rect::new(area.x + 4, area.y, bar_w, 1);
+        let pct_r = Rect::new(area.right().saturating_sub(4), area.y, 4, 1);
+
+        f.render_widget(Paragraph::new("VOL").style(lbl_style), lbl_r);
+        f.render_widget(
+            Paragraph::new(Line::from(draw_volume_bar_spans(
+                st.volume,
+                muted,
+                bar_w as usize,
+                bg,
+                active,
+            ))),
+            bar_r,
+        );
+        f.render_widget(Paragraph::new(pct_text).style(pct_style), pct_r);
+
+        push_hit(hits, lbl_r, Action::VolMute);
+        push_hit(hits, bar_r, Action::VolBar);
+        push_hit(hits, pct_r, Action::VolMute);
+    } else {
+        // Compact: `- VOL  80% +`
+        let down_r = Rect::new(area.x, area.y, 1, 1);
+        let mid_r = Rect::new(area.x + 2, area.y, 8, 1);
+        let up_r = Rect::new(area.x + 11, area.y, 1, 1);
+
+        f.render_widget(Paragraph::new("-").style(fg(DIM).bg(bg)), down_r);
+        f.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled("VOL ", lbl_style),
+                Span::styled(pct_text, pct_style),
+            ])),
+            mid_r,
+        );
+        f.render_widget(Paragraph::new("+").style(fg(DIM).bg(bg)), up_r);
+
+        push_hit(hits, down_r, Action::VolDown);
+        push_hit(hits, mid_r, Action::VolMute);
+        push_hit(hits, up_r, Action::VolUp);
+    }
+}
+
+fn draw_volume_hud(f: &mut Frame, anchor: Rect, d: &Deck) {
+    if anchor.width < 26 || anchor.height < 4 {
+        return;
+    }
+    let w = 28u16.min(anchor.width.saturating_sub(2));
+    let h = 3u16;
+    let x = anchor.right().saturating_sub(w + 1);
+    let y = anchor.bottom().saturating_sub(h + 1);
+    let rect = Rect::new(x, y, w, h);
+
+    let st = &d.sound;
+    let muted = st.muted;
+    f.render_widget(Clear, rect);
+    let border_col = if muted { ASH } else { SILVER };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Plain)
+        .border_style(fg(border_col).bg(SURFACE))
+        .style(Style::default().bg(SURFACE));
+    let inner = block.inner(rect);
+    f.render_widget(block, rect);
+
+    if inner.width < 12 || inner.height == 0 {
+        return;
+    }
+    let bar_w = inner.width.saturating_sub(12) as usize;
+    let mut spans = Vec::with_capacity(6);
+    spans.push(Span::styled(
+        if muted { " MUTE " } else { " VOL  " },
+        if muted {
+            bold(DIM).bg(SURFACE)
+        } else {
+            bold(WHITE).bg(SURFACE)
+        },
+    ));
+    spans.extend(draw_volume_bar_spans(
+        st.volume, muted, bar_w, SURFACE, true,
+    ));
+    let readout = if muted {
+        " MUTE ".to_owned()
+    } else {
+        format!(" {:>3}% ", st.volume.clamp(0, 100))
+    };
+    spans.push(Span::styled(
+        readout,
+        if muted {
+            bold(DIM).bg(SURFACE)
+        } else {
+            bold(WHITE).bg(SURFACE)
+        },
+    ));
+    f.render_widget(
+        Paragraph::new(Line::from(spans)).style(Style::default().bg(SURFACE)),
+        inner,
+    );
+}
+
 fn draw_help(f: &mut Frame, area: Rect, hits: &mut Vec<Hit>) {
     let inner = Rect::new(
         area.x + 3.min(area.width / 4),
@@ -2724,8 +3058,8 @@ fn draw_help(f: &mut Frame, area: Rect, hits: &mut Vec<Hit>) {
             "Search · switch Songs/Albums · recall search history",
         ),
         (
-            "1  2  3  4  5",
-            "Library · Albums · Playlists · Queue · Lyrics",
+            "1–5   6 / ,",
+            "Library · Albums · Playlists · Queue · Lyrics · Settings",
         ),
         (
             "Z   V",
@@ -2748,12 +3082,15 @@ fn draw_help(f: &mut Frame, area: Rect, hits: &mut Vec<Hit>) {
             "[ / ]   \\",
             "Adjust lyric sync ±0.25s · reset offset · Home snap",
         ),
-        ("Left / Right", "Browse albums or seek 5s"),
-        ("+ / -   R", "Volume · reload media"),
-        ("M   Ctrl-L", "Toggle motion · sign out"),
+        ("Left / Right", "Browse albums or seek (step in Settings)"),
+        (
+            "+ / -   X / 0",
+            "Volume ±5% (or Shift+Up/Dn) · mute / unmute",
+        ),
+        ("R   M   Ctrl-L", "Reload media · toggle motion · sign out"),
         (
             "Mouse",
-            "Click vinyl +10s (right -10s) · drag to pull out or spin-scrub",
+            "Drag/scroll volume bar · click VOL mute · vinyl +10s / drag scrub",
         ),
         ("?   Esc   Q", "Close help · go back · quit"),
     ];
@@ -2778,6 +3115,251 @@ fn draw_help(f: &mut Frame, area: Rect, hits: &mut Vec<Hit>) {
     push_hit(hits, area, Action::Back);
 }
 
+fn draw_settings(f: &mut Frame, area: Rect, d: &Deck, hits: &mut Vec<Hit>) {
+    let pad_x = 3.min(area.width / 8);
+    let inner = Rect::new(
+        area.x + pad_x,
+        area.y + 1,
+        area.width.saturating_sub(pad_x * 2),
+        area.height.saturating_sub(1),
+    );
+    if inner.width < 16 || inner.height < 3 {
+        return;
+    }
+
+    let head = Rect::new(inner.x, inner.y, inner.width, 1);
+    f.render_widget(Paragraph::new("Settings").style(bold(WHITE)), head);
+    if inner.width >= 24 {
+        let close_lbl = " Esc close ";
+        let cw = close_lbl.width() as u16;
+        let cr = Rect::new(head.right() - cw, head.y, cw, 1);
+        f.render_widget(Paragraph::new(close_lbl).style(fg(ASH).bg(VOID)), cr);
+        push_hit(hits, cr, Action::Back);
+    }
+    hline(f, Rect::new(inner.x, inner.y + 1, inner.width, 1));
+
+    let body = Rect::new(
+        inner.x,
+        inner.y + 2,
+        inner.width,
+        inner.height.saturating_sub(2),
+    );
+    if body.is_empty() {
+        return;
+    }
+
+    let split = body.width >= 88 && body.height >= 8;
+    let (list_area, div_area, info_area) = if split {
+        let info_w = (body.width * 34 / 100).clamp(28, 40);
+        let cols = Layout::horizontal([
+            Constraint::Min(44),
+            Constraint::Length(1),
+            Constraint::Length(info_w),
+        ])
+        .split(body);
+        (cols[0], Some(cols[1]), Some(cols[2]))
+    } else {
+        (body, None, None)
+    };
+
+    enum Row {
+        Spacer,
+        Section(&'static str),
+        Item(usize),
+        Note(String),
+    }
+    let mut rows = Vec::with_capacity(SETTING_ITEMS.len() + 12);
+    let mut last_section = "";
+    let mut selected_row = 0usize;
+    for (idx, item) in SETTING_ITEMS.iter().enumerate() {
+        let sec = item.section();
+        if sec != last_section {
+            if !last_section.is_empty() {
+                rows.push(Row::Spacer);
+            }
+            rows.push(Row::Section(sec));
+            last_section = sec;
+        }
+        if idx == d.settings_cursor {
+            selected_row = rows.len();
+        }
+        rows.push(Row::Item(idx));
+    }
+    if info_area.is_none() {
+        rows.push(Row::Spacer);
+        rows.push(Row::Note(format!("Session: {}", d.session_kind)));
+        if let Some(dir) = crate::state::config_dir() {
+            rows.push(Row::Note(format!("Config:  {}", dir.display())));
+        }
+    }
+
+    let view_h = list_area.height as usize;
+    let start = if rows.len() <= view_h {
+        0
+    } else {
+        let anchor = selected_row.saturating_sub(1);
+        anchor
+            .saturating_sub(view_h / 2)
+            .min(rows.len().saturating_sub(view_h))
+    };
+
+    let right_pad = u16::from(split) * 2;
+    let row_w = list_area.width.saturating_sub(right_pad);
+    for (offset, row) in rows.iter().skip(start).take(view_h).enumerate() {
+        let y = list_area.y + offset as u16;
+        let rect = Rect::new(list_area.x, y, row_w, 1);
+        match row {
+            Row::Spacer => (),
+            Row::Section(name) => {
+                f.render_widget(Paragraph::new(*name).style(bold(ASH).bg(VOID)), rect);
+            }
+            Row::Note(text) => {
+                f.render_widget(
+                    Paragraph::new(clip(text, row_w as usize)).style(fg(ASH).bg(VOID)),
+                    rect,
+                );
+            }
+            Row::Item(idx) => {
+                let item = SETTING_ITEMS[*idx];
+                let selected = *idx == d.settings_cursor;
+                let val = d.setting_value(item);
+                let bg = if selected { WELL } else { VOID };
+                f.render_widget(Block::default().style(Style::default().bg(bg)), rect);
+
+                let prefix = if selected { "▸ " } else { "  " };
+                let val_block = if item.is_stepper() {
+                    format!("< {val} >")
+                } else {
+                    format!("[ {val} ]")
+                };
+                let vw = (val_block.width() as u16).min(row_w.saturating_sub(6));
+                let key_hint = if !split && row_w >= 58 && item.shortcut() != "—" {
+                    format!("  {}", item.shortcut())
+                } else {
+                    String::new()
+                };
+                let kw = key_hint.width() as u16;
+                let label_room = row_w.saturating_sub(vw + kw + 3) as usize;
+                let label_text = format!("{prefix}{}", clip(item.label(), label_room));
+
+                let label_style = if selected {
+                    bold(WHITE).bg(bg)
+                } else {
+                    fg(INK).bg(bg)
+                };
+                f.render_widget(
+                    Paragraph::new(label_text).style(label_style),
+                    Rect::new(rect.x, y, row_w.saturating_sub(vw + kw), 1),
+                );
+
+                if kw > 0 {
+                    f.render_widget(
+                        Paragraph::new(key_hint).style(fg(ASH).bg(bg)),
+                        Rect::new(rect.right().saturating_sub(vw + kw + 1), y, kw, 1),
+                    );
+                }
+
+                let val_x = rect.right().saturating_sub(vw + 1);
+                let val_r = Rect::new(val_x, y, vw, 1);
+                if item.is_stepper() && vw >= 5 {
+                    let arrow_style = if selected {
+                        bold(WHITE).bg(bg)
+                    } else {
+                        fg(ASH).bg(bg)
+                    };
+                    let mid_style = if selected {
+                        bold(VOID).bg(SEL_BG)
+                    } else {
+                        fg(SILVER).bg(bg)
+                    };
+                    let mid = clip(&format!(" {val} "), vw.saturating_sub(2) as usize);
+                    f.render_widget(
+                        Paragraph::new(Line::from(vec![
+                            Span::styled("<", arrow_style),
+                            Span::styled(mid, mid_style),
+                            Span::styled(">", arrow_style),
+                        ]))
+                        .alignment(Alignment::Right),
+                        val_r,
+                    );
+                    push_hit(hits, rect, Action::Setting(*idx, 0));
+                    push_hit(hits, Rect::new(val_x, y, 2, 1), Action::Setting(*idx, -1));
+                    push_hit(
+                        hits,
+                        Rect::new(val_r.right().saturating_sub(2), y, 2, 1),
+                        Action::Setting(*idx, 1),
+                    );
+                } else {
+                    let btn_style = if selected {
+                        pill_active()
+                    } else {
+                        fg(DIM).bg(bg)
+                    };
+                    f.render_widget(
+                        Paragraph::new(clip(&val_block, vw as usize))
+                            .alignment(Alignment::Right)
+                            .style(btn_style),
+                        val_r,
+                    );
+                    push_hit(hits, rect, Action::Setting(*idx, 0));
+                }
+            }
+        }
+    }
+
+    if let Some(da) = div_area {
+        vline(f, da);
+    }
+    if let Some(ia) = info_area {
+        let pad = Rect::new(ia.x + 2, ia.y, ia.width.saturating_sub(2), ia.height);
+        if !pad.is_empty() {
+            let item = SETTING_ITEMS[d.settings_cursor.min(SETTING_ITEMS.len() - 1)];
+            let config_path = crate::state::config_dir()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "Unavailable".into());
+            let lines = vec![
+                Line::styled(item.section(), bold(ASH)),
+                Line::styled(item.label(), bold(WHITE)),
+                Line::default(),
+                Line::styled(item.description(), fg(SILVER)),
+                Line::default(),
+                Line::from(vec![
+                    Span::styled("Shortcut  ", fg(DIM)),
+                    Span::styled(item.shortcut(), bold(INK)),
+                ]),
+                Line::default(),
+                Line::styled("─".repeat(pad.width as usize), fg(HAIRLINE)),
+                Line::default(),
+                Line::styled("DIAGNOSTICS", bold(ASH)),
+                Line::from(vec![
+                    Span::styled("Session ", fg(DIM)),
+                    Span::styled(d.session_kind, fg(SILVER)),
+                ]),
+                Line::from(vec![
+                    Span::styled("Config  ", fg(DIM)),
+                    Span::styled(config_path, fg(SILVER)),
+                ]),
+                Line::from(vec![
+                    Span::styled("Saved   ", fg(DIM)),
+                    Span::styled(
+                        format!(
+                            "{} searches · {} offsets",
+                            d.search_history_len(),
+                            d.lyric_offsets_len()
+                        ),
+                        fg(SILVER),
+                    ),
+                ]),
+                Line::from(vec![
+                    Span::styled("Version ", fg(DIM)),
+                    Span::styled(concat!("reloc ", env!("CARGO_PKG_VERSION")), fg(DIM)),
+                ]),
+            ];
+            f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), pad);
+        }
+    }
+}
+
 fn draw_footer(f: &mut Frame, area: Rect, d: &Deck) {
     if area.is_empty() {
         return;
@@ -2799,12 +3381,18 @@ fn draw_footer(f: &mut Frame, area: Rect, d: &Deck) {
         "Enter search  ·  Up/Down history  ·  Tab switch type  ·  Esc cancel"
     } else if d.input == Some(Input::Client) {
         "Enter import  ·  Esc cancel"
+    } else if d.input == Some(Input::Cookie) {
+        "Paste cookie or Copy as cURL  ·  Enter verify  ·  Esc cancel"
     } else if !d.live && d.code.is_some() {
         "B open browser  ·  Esc cancel  ·  Q quit"
+    } else if !d.live && d.browser_auth {
+        "Complete sign-in in browser window  ·  Esc cancel  ·  Q quit"
     } else if !d.live {
-        "Enter sign in  ·  I import JSON  ·  M motion  ·  Q quit"
+        "Enter browser sign in  ·  C paste cookie  ·  O OAuth  ·  I JSON  ·  Q quit"
     } else if d.help {
         "Esc close  ·  Q quit"
+    } else if d.settings {
+        "Up/Down select  ·  Left/Right adjust  ·  Enter toggle/run  ·  , / Esc close"
     } else if d.lyrics_open && d.lyric_mode == LyricMode::Coding {
         "T lyric style  ·  E language (Rust/Py/JS)  ·  Click line seek  ·  [ / ] sync  ·  Esc back"
     } else if d.lyrics_open {
@@ -2818,7 +3406,7 @@ fn draw_footer(f: &mut Frame, area: Rect, d: &Deck) {
     } else if matches!(d.page, Page::Release | Page::Playlist) {
         "Enter play  ·  A queue  ·  Esc back  ·  Y lyrics"
     } else {
-        "/ search  ·  Space play  ·  Y lyrics  ·  Z zen  ·  V art  ·  ? help"
+        "/ search  ·  Space play  ·  + / - vol  ·  X mute  ·  Y lyrics  ·  ? help"
     };
 
     if !notice.is_empty() {
@@ -2858,12 +3446,12 @@ pub fn draw(
         return;
     }
 
-    if d.live && d.zen && !d.help {
+    if d.live && d.zen && !d.help && !d.settings {
         draw_zen(f, a, d, m, hits, disc_hit);
         return;
     }
 
-    let search_h = if !d.live || d.help {
+    let search_h = if !d.live || d.help || d.settings {
         0
     } else if a.height >= 16 {
         2
@@ -2871,13 +3459,13 @@ pub fn draw(
         1
     };
 
-    let transport_h = if d.live && !d.help {
+    let transport_h = if d.live && !d.help && (!d.settings || a.height >= 16) {
         if a.height >= 15 { 3 } else { 2 }
     } else {
         0
     };
 
-    let client_input_h = u16::from(!d.live && d.input == Some(Input::Client));
+    let gate_input_h = u16::from(!d.live && matches!(d.input, Some(Input::Client | Input::Cookie)));
 
     let parts = Layout::vertical([
         Constraint::Length(1),
@@ -2885,7 +3473,7 @@ pub fn draw(
         Constraint::Min(4),
         Constraint::Length(transport_h),
         Constraint::Length(1),
-        Constraint::Length(client_input_h),
+        Constraint::Length(gate_input_h),
     ])
     .split(a);
 
@@ -2896,9 +3484,11 @@ pub fn draw(
     }
 
     if !d.live {
-        draw_gate(f, parts[2], d);
+        draw_gate(f, parts[2], d, hits);
     } else if d.help {
         draw_help(f, parts[2], hits);
+    } else if d.settings {
+        draw_settings(f, parts[2], d, hits);
     } else if d.lyrics_open {
         draw_lyrics(f, parts[2], d, m, hits, disc_hit);
     } else if d.page == Page::Albums {
@@ -2927,7 +3517,13 @@ pub fn draw(
     } else {
         draw_track_list(f, parts[2], d, hits);
     }
-    sleeve::draw_sparkles(f, parts[2], d.frame, VOID, d.audio_energy());
+    if d.sparkles && !d.settings {
+        sleeve::draw_sparkles(f, parts[2], d.frame, VOID, d.audio_energy());
+    }
+
+    if d.live && !d.help && d.vol_hud_active() {
+        draw_volume_hud(f, parts[2], d);
+    }
 
     if transport_h > 0 {
         draw_transport(f, parts[3], d, hits);
@@ -2935,22 +3531,48 @@ pub fn draw(
 
     draw_footer(f, parts[4], d);
 
-    if client_input_h > 0 {
+    if gate_input_h > 0 {
         let r = parts[5];
-        let label = " OAuth JSON path > ";
+        let is_cookie = d.input == Some(Input::Cookie);
+        let label = if is_cookie {
+            " Cookie / cURL > "
+        } else {
+            " OAuth JSON path > "
+        };
         let lw = label.width() as u16;
         let room = r.width.saturating_sub(lw);
-        let (visible, caret) = d.editor.window(room);
         f.render_widget(Clear, r);
-        f.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::styled(label, pill_active()),
-                Span::styled(clip(visible, room as usize), bold(WHITE).bg(WELL)),
-            ]))
-            .style(Style::default().bg(WELL)),
-            r,
-        );
-        f.set_cursor_position((r.x + lw + caret.min(room.saturating_sub(1)), r.y));
+        if is_cookie {
+            // Never echo raw session cookies onto the terminal surface.
+            let len = d.editor.value.len();
+            let shown = if len == 0 {
+                String::new()
+            } else {
+                let dots = "•".repeat(len.min(18));
+                format!("{dots} ({len} bytes)")
+            };
+            let caret = shown.width() as u16;
+            f.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::styled(label, pill_active()),
+                    Span::styled(clip(&shown, room as usize), bold(WHITE).bg(WELL)),
+                ]))
+                .style(Style::default().bg(WELL)),
+                r,
+            );
+            f.set_cursor_position((r.x + lw + caret.min(room.saturating_sub(1)), r.y));
+        } else {
+            let (visible, caret) = d.editor.window(room);
+            f.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::styled(label, pill_active()),
+                    Span::styled(clip(visible, room as usize), bold(WHITE).bg(WELL)),
+                ]))
+                .style(Style::default().bg(WELL)),
+                r,
+            );
+            f.set_cursor_position((r.x + lw + caret.min(room.saturating_sub(1)), r.y));
+        }
     }
 }
 
@@ -3563,5 +4185,69 @@ mod tests {
         // Narrow Word terminal fallback check — strictly pure monochrome
         let (b_narrow, _) = render_buf(62, 20, &d, &m);
         assert_pure_monochrome(&b_narrow);
+    }
+
+    #[test]
+    fn volume_bar_mute_zen_and_hud_are_interactive_and_monochrome() {
+        let mut d = Deck::new_for_test();
+        d.live = true;
+        d.busy = false;
+        d.status.clear();
+        d.queue.tracks.push(Track {
+            video_id: "abcdefghijk".into(),
+            title: "Midnight Groove".into(),
+            artist: "Mono Trio".into(),
+            album: Some("Darkroom".into()),
+            cover: None,
+            duration_secs: Some(180),
+        });
+        d.queue.current = Some(0);
+        d.sound.state = State::Playing;
+        let m = Media::new();
+
+        // Wide transport: full interactive slider + +/- + mute + readout
+        let (b_wide, h_wide) = render_buf(118, 28, &d, &m);
+        assert_pure_monochrome(&b_wide);
+        let wide_txt = text_of(&b_wide);
+        assert!(wide_txt.contains("VOL") && wide_txt.contains("80%"));
+        assert!(h_wide.iter().any(|h| h.action == Action::VolBar));
+        assert!(h_wide.iter().any(|h| h.action == Action::VolMute));
+        assert!(h_wide.iter().any(|h| h.action == Action::VolDown));
+        assert!(h_wide.iter().any(|h| h.action == Action::VolUp));
+
+        // Medium transport: interactive slider + mute
+        let (b_med, h_med) = render_buf(78, 24, &d, &m);
+        assert_pure_monochrome(&b_med);
+        assert!(h_med.iter().any(|h| h.action == Action::VolBar));
+        assert!(h_med.iter().any(|h| h.action == Action::VolMute));
+
+        // Compact transport: - VOL 80% +
+        let (b_small, h_small) = render_buf(46, 20, &d, &m);
+        assert_pure_monochrome(&b_small);
+        assert!(h_small.iter().any(|h| h.action == Action::VolDown));
+        assert!(h_small.iter().any(|h| h.action == Action::VolMute));
+        assert!(h_small.iter().any(|h| h.action == Action::VolUp));
+
+        // Adjusting volume activates transient darkroom Volume HUD (still pure monochrome)
+        d.volume(-15);
+        assert_eq!(d.sound.volume, 65);
+        assert!(d.vol_hud_active());
+        let (b_hud, _) = render_buf(118, 28, &d, &m);
+        assert_pure_monochrome(&b_hud);
+        assert!(text_of(&b_hud).contains("65%"));
+
+        // Muted state renders MUTE cleanly in both transport & Zen mode
+        d.toggle_mute();
+        assert!(d.sound.muted);
+        let (b_muted, _) = render_buf(118, 28, &d, &m);
+        assert_pure_monochrome(&b_muted);
+        assert!(text_of(&b_muted).contains("MUTE"));
+
+        d.zen = true;
+        let (b_zen, h_zen) = render_buf(118, 28, &d, &m);
+        assert_pure_monochrome(&b_zen);
+        assert!(text_of(&b_zen).contains("MUTE"));
+        assert!(h_zen.iter().any(|h| h.action == Action::VolBar));
+        assert!(h_zen.iter().any(|h| h.action == Action::VolMute));
     }
 }

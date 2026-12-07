@@ -2,6 +2,7 @@
 client.json
 client_secret*.json
 oauth.json
+web.json
 state.json
 .env
 .env.*

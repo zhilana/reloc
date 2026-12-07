@@ -39,6 +39,8 @@ enum Items {
 }
 enum Request {
     Restore,
+    LoginBrowser(Arc<AtomicBool>),
+    LoginCookie(String),
     Login(Arc<AtomicBool>),
     Import(String),
     Logout,
@@ -51,6 +53,8 @@ enum Request {
 enum Reply {
     Restored(Result<bool, MusicError>),
     Code(String, String),
+    AuthStatus(String),
+    SessionKind(&'static str),
     Signed(Result<(), MusicError>),
     Imported(Result<(), MusicError>),
     LoggedOut(Result<(), MusicError>),
@@ -68,9 +72,17 @@ fn worker(
     let (updates, rx) = mpsc::channel();
     thread::spawn(move || {
         let mut music = Music::new();
+        let mut last_auth = music.auth_label();
         for req in work {
             let result = match req {
                 Request::Restore => Reply::Restored(music.restore()),
+                Request::LoginBrowser(cancel) => Reply::Signed(music.login_browser(
+                    |msg| {
+                        let _ = updates.send(Reply::AuthStatus(msg.to_owned()));
+                    },
+                    &cancel,
+                )),
+                Request::LoginCookie(raw) => Reply::Signed(music.login_cookie(&raw)),
                 Request::Login(cancel) => Reply::Signed(music.login(
                     |url, code| {
                         let _ = updates.send(Reply::Code(url, code));
@@ -114,6 +126,13 @@ fn worker(
             if updates.send(result).is_err() {
                 break;
             }
+            let auth_now = music.auth_label();
+            if auth_now != last_auth {
+                last_auth = auth_now;
+                if updates.send(Reply::SessionKind(auth_now)).is_err() {
+                    break;
+                }
+            }
         }
     });
     (tx, rx)
@@ -132,12 +151,160 @@ pub enum Page {
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum Input {
     Client,
+    Cookie,
     Search,
 }
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum Scope {
     Songs,
     Albums,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingItem {
+    Volume,
+    SeekStep,
+    Shuffle,
+    Repeat,
+    Autoplay,
+    ArtMode,
+    Motion,
+    Sparkles,
+    Spectrum,
+    LyricMode,
+    CodeLang,
+    TrackSync,
+    DiscordRpc,
+    ClearHistory,
+    ClearOffsets,
+    ResetPrefs,
+    SignOut,
+}
+
+pub const SETTING_ITEMS: [SettingItem; 17] = [
+    SettingItem::Volume,
+    SettingItem::SeekStep,
+    SettingItem::Shuffle,
+    SettingItem::Repeat,
+    SettingItem::Autoplay,
+    SettingItem::ArtMode,
+    SettingItem::Motion,
+    SettingItem::Sparkles,
+    SettingItem::Spectrum,
+    SettingItem::LyricMode,
+    SettingItem::CodeLang,
+    SettingItem::TrackSync,
+    SettingItem::DiscordRpc,
+    SettingItem::ClearHistory,
+    SettingItem::ClearOffsets,
+    SettingItem::ResetPrefs,
+    SettingItem::SignOut,
+];
+
+impl SettingItem {
+    pub fn section(self) -> &'static str {
+        match self {
+            Self::Volume | Self::SeekStep | Self::Shuffle | Self::Repeat | Self::Autoplay => {
+                "PLAYBACK"
+            }
+            Self::ArtMode | Self::Motion | Self::Sparkles | Self::Spectrum => "APPEARANCE",
+            Self::LyricMode | Self::CodeLang | Self::TrackSync => "LYRICS",
+            Self::DiscordRpc => "INTEGRATIONS",
+            Self::ClearHistory | Self::ClearOffsets | Self::ResetPrefs => "DATA & RECOVERY",
+            Self::SignOut => "ACCOUNT",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Volume => "Volume",
+            Self::SeekStep => "Seek step",
+            Self::Shuffle => "Shuffle",
+            Self::Repeat => "Repeat mode",
+            Self::Autoplay => "Smart Radio autoplay",
+            Self::ArtMode => "Cover art renderer",
+            Self::Motion => "Motion animations",
+            Self::Sparkles => "Background sparkles",
+            Self::Spectrum => "Live FFT spectrum",
+            Self::LyricMode => "Lyric style",
+            Self::CodeLang => "Coding language",
+            Self::TrackSync => "Track sync offset",
+            Self::DiscordRpc => "Discord Rich Presence",
+            Self::ClearHistory => "Clear search history",
+            Self::ClearOffsets => "Clear lyric offsets",
+            Self::ResetPrefs => "Reset preferences",
+            Self::SignOut => "Sign out",
+        }
+    }
+
+    pub fn shortcut(self) -> &'static str {
+        match self {
+            Self::Volume => "+ / -  X",
+            Self::SeekStep => "Left / Right",
+            Self::Shuffle => "S",
+            Self::Repeat => "O",
+            Self::Autoplay => "U",
+            Self::ArtMode => "V",
+            Self::Motion => "M",
+            Self::Sparkles => "—",
+            Self::Spectrum => "—",
+            Self::LyricMode => "T",
+            Self::CodeLang => "E",
+            Self::TrackSync => "[ / ]  \\",
+            Self::DiscordRpc => "—",
+            Self::ClearHistory => "—",
+            Self::ClearOffsets => "—",
+            Self::ResetPrefs => "—",
+            Self::SignOut => "Ctrl-L",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Volume => "Master playback volume (Left/Right ±5%, Enter/Space mutes).",
+            Self::SeekStep => "Seconds skipped when pressing Left or Right arrow while playing.",
+            Self::Shuffle => "Randomize order within the active album or playlist queue.",
+            Self::Repeat => "Repeat off, repeat whole queue, or loop the current track.",
+            Self::Autoplay => "Stream ranked YouTube Music Up Next tracks after your queue ends.",
+            Self::ArtMode => {
+                "Switch monochrome renderer: HD half-block, Braille, ASCII, Cassette, or Turntable."
+            }
+            Self::Motion => "Pause animations to drop into low-power idle refresh (250–1000 ms).",
+            Self::Sparkles => {
+                "Render subtle grayscale stardust on empty darkroom background cells."
+            }
+            Self::Spectrum => {
+                "Tap PipeWire/PulseAudio monitor via parec for audio-reactive FFT bars."
+            }
+            Self::LyricMode => "Choose Original liquid wave, Coding typewriter, or Word spotlight.",
+            Self::CodeLang => "Syntax language used in Coding lyric mode (Rust, Python, JS).",
+            Self::TrackSync => {
+                "Per-track lyric timing nudge (Left/Right ±0.25s, Enter resets to 0)."
+            }
+            Self::DiscordRpc => {
+                "Broadcast playing track to local Linux Discord IPC (set RELOC_DISCORD_CLIENT_ID for custom app name)."
+            }
+            Self::ClearHistory => "Erase saved search queries from state.json.",
+            Self::ClearOffsets => "Erase all saved per-track lyric sync offsets from state.json.",
+            Self::ResetPrefs => {
+                "Restore default playback, visual, and lyric settings (keeps queue and login)."
+            }
+            Self::SignOut => {
+                "Lock Reloc and delete local web.json / oauth.json (keeps client.json)."
+            }
+        }
+    }
+
+    pub fn is_stepper(self) -> bool {
+        !matches!(
+            self,
+            Self::ClearHistory | Self::ClearOffsets | Self::ResetPrefs | Self::SignOut
+        )
+    }
+
+    pub fn confirm_on_click(self) -> bool {
+        !self.is_stepper()
+    }
 }
 
 /// Three-tier playback queue:
@@ -401,6 +568,8 @@ pub struct Deck {
     pub busy: bool,
     pub loading: bool,
     pub code: Option<(String, String)>,
+    pub browser_auth: bool,
+    pub browser_name: Option<String>,
     pub page: Page,
     pub input: Option<Input>,
     pub editor: Editor,
@@ -452,9 +621,17 @@ pub struct Deck {
     pub entered_at: usize,
     pub status: String,
     pub help: bool,
+    pub settings: bool,
+    pub settings_cursor: usize,
+    pub sparkles: bool,
+    pub fft_enabled: bool,
+    pub seek_secs: i64,
+    pub discord_rpc: bool,
+    pub session_kind: &'static str,
     pub motion: bool,
     pub frame: usize,
     vinyl: VinylPhysics,
+    vol_hud_until: Option<Instant>,
 }
 
 impl Deck {
@@ -514,6 +691,7 @@ impl Deck {
     ) -> Self {
         let mut audio = Audio::new();
         audio.set_volume(saved.volume);
+        audio.set_muted(saved.muted);
         let sound = audio.snapshot();
         let seed = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -533,6 +711,12 @@ impl Deck {
             busy: true,
             loading: false,
             code: None,
+            browser_auth: false,
+            browser_name: if persist {
+                crate::music::find_browser().map(|b| b.name)
+            } else {
+                Some("Browser".into())
+            },
             page: Page::Library,
             input: None,
             editor: Editor::default(),
@@ -576,6 +760,10 @@ impl Deck {
             liked: HashMap::new(),
             like_probed: HashSet::new(),
             motion: saved.motion,
+            sparkles: saved.sparkles,
+            fft_enabled: saved.fft_enabled,
+            seek_secs: state::normalize_seek_secs(saved.seek_secs),
+            discord_rpc: saved.discord_rpc,
             saved,
             persist,
             history_idx: None,
@@ -585,8 +773,12 @@ impl Deck {
             entered_at: 0,
             status: "Checking saved session...".into(),
             help: false,
+            settings: false,
+            settings_cursor: 0,
+            session_kind: "Signed out",
             frame: 0,
             vinyl: VinylPhysics::new(),
+            vol_hud_until: None,
         }
     }
 
@@ -595,7 +787,12 @@ impl Deck {
             return;
         }
         self.saved.volume = self.sound.volume;
+        self.saved.muted = self.sound.muted;
         self.saved.motion = self.motion;
+        self.saved.sparkles = self.sparkles;
+        self.saved.fft_enabled = self.fft_enabled;
+        self.saved.seek_secs = state::normalize_seek_secs(self.seek_secs);
+        self.saved.discord_rpc = self.discord_rpc;
         self.saved.shuffle = self.shuffle;
         self.saved.repeat = self.repeat;
         self.saved.autoplay = self.autoplay;
@@ -799,11 +996,14 @@ impl Deck {
         self.live = false;
         self.loading = false;
         self.help = false;
+        self.settings = false;
+        self.session_kind = "Signed out";
         self.zen = false;
         self.input = None;
         self.history_idx = None;
         self.editor.clear();
         self.code = None;
+        self.browser_auth = false;
         self.catalog.clear();
         self.query.clear();
         self.albums.clear();
@@ -888,8 +1088,17 @@ impl Deck {
                     self.status = "Enter the code at Google and approve access.".into();
                 }
             }
+            Reply::AuthStatus(msg) => {
+                if !self.live && self.busy {
+                    self.status = msg;
+                }
+            }
+            Reply::SessionKind(kind) => {
+                self.session_kind = kind;
+            }
             Reply::Signed(result) => {
                 self.busy = false;
+                self.browser_auth = false;
                 self.code = None;
                 let cancelled = self
                     .cancel
@@ -906,7 +1115,7 @@ impl Deck {
                 self.busy = false;
                 self.status = result.map_or_else(
                     |e| e.to_string(),
-                    |_| "OAuth client imported. Press Enter to sign in.".into(),
+                    |_| "OAuth client imported. Press O to start device sign-in.".into(),
                 );
             }
             Reply::LoggedOut(result) => {
@@ -1060,8 +1269,10 @@ impl Deck {
         self.sound = self.audio.snapshot();
         let needs_fft = self.live
             && self.motion
+            && self.fft_enabled
             && self.sound.state == State::Playing
             && !self.help
+            && !self.settings
             && (self.lyrics_open || self.zen || self.page != Page::Albums);
         self.spectrum.set_active(needs_fft);
         self.bands = if needs_fft {
@@ -1078,6 +1289,9 @@ impl Deck {
             self.motion,
             now,
         );
+        if self.vol_hud_until.is_some_and(|until| now >= until) {
+            self.vol_hud_until = None;
+        }
         if self.live && self.sound.state == State::Ended {
             self.on_track_ended();
         }
@@ -1098,22 +1312,33 @@ impl Deck {
             || self.loading
             || self.radio_loading
             || (self.live && self.sound.state == State::Loading);
-        if !self.motion {
-            return if playing || spinning { 250 } else { 1000 };
-        }
-        if !self.live {
-            return if spinning { 125 } else { 180 };
-        }
-        if self.help {
-            return 600;
-        }
-        if playing {
+        let base = if !self.motion {
+            if playing || spinning { 250 } else { 1000 }
+        } else if !self.live {
+            if spinning { 125 } else { 180 }
+        } else if self.help || self.settings {
+            600
+        } else if playing {
             if self.lyrics_open || self.zen { 66 } else { 95 }
         } else if spinning {
             125
         } else {
             350
+        };
+        if self.vol_hud_active() {
+            base.min(150)
+        } else {
+            base
         }
+    }
+
+    pub fn vol_hud_active(&self) -> bool {
+        self.vol_hud_until
+            .is_some_and(|until| Instant::now() < until)
+    }
+
+    fn show_vol_hud(&mut self) {
+        self.vol_hud_until = Some(Instant::now() + Duration::from_millis(1600));
     }
 
     pub fn audio_energy(&self) -> f32 {
@@ -1755,6 +1980,7 @@ impl Deck {
         }
         self.vinyl.grab = None;
         self.help = false;
+        self.settings = false;
         self.zen = false;
         if self.input != Some(Input::Search) {
             self.edit(Input::Search);
@@ -1771,6 +1997,7 @@ impl Deck {
         self.input = None;
         self.editor.clear();
         self.help = false;
+        self.settings = false;
         self.browse(Source::Library);
     }
 
@@ -1781,6 +2008,7 @@ impl Deck {
         self.input = None;
         self.editor.clear();
         self.help = false;
+        self.settings = false;
         self.browse(Source::Albums(None));
     }
 
@@ -1791,6 +2019,7 @@ impl Deck {
         self.input = None;
         self.editor.clear();
         self.help = false;
+        self.settings = false;
         self.browse(Source::Playlists);
     }
 
@@ -1801,6 +2030,7 @@ impl Deck {
         self.input = None;
         self.editor.clear();
         self.help = false;
+        self.settings = false;
         self.zen = false;
         self.lyrics_open = false;
         self.catalog_failed = false;
@@ -1819,6 +2049,7 @@ impl Deck {
         self.input = None;
         self.editor.clear();
         self.help = false;
+        self.settings = false;
         self.zen = false;
         self.lyrics_open = !self.lyrics_open;
         self.lyric_scroll = 0;
@@ -1832,6 +2063,7 @@ impl Deck {
         self.input = None;
         self.editor.clear();
         self.help = false;
+        self.settings = false;
         self.zen = !self.zen;
         self.lyric_scroll = 0;
         self.entered_at = self.frame;
@@ -1963,7 +2195,296 @@ impl Deck {
         self.vinyl.grab = None;
         self.input = None;
         self.editor.clear();
+        self.settings = false;
         self.help = !self.help;
+    }
+
+    pub fn toggle_settings(&mut self) {
+        if !self.live {
+            return;
+        }
+        self.vinyl.grab = None;
+        self.input = None;
+        self.editor.clear();
+        self.help = false;
+        self.zen = false;
+        self.settings = !self.settings;
+    }
+
+    pub fn settings_step(&mut self, delta: isize) {
+        if !self.settings {
+            return;
+        }
+        let max = SETTING_ITEMS.len().saturating_sub(1);
+        self.settings_cursor = self.settings_cursor.saturating_add_signed(delta).min(max);
+    }
+
+    pub fn search_history_len(&self) -> usize {
+        self.saved.search_history.len()
+    }
+
+    pub fn lyric_offsets_len(&self) -> usize {
+        self.saved.lyric_offsets.len()
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn discord_client_id(&self) -> Option<&str> {
+        self.saved.discord_client_id.as_deref()
+    }
+
+    pub fn setting_value(&self, item: SettingItem) -> String {
+        match item {
+            SettingItem::Volume => {
+                if self.sound.muted {
+                    format!("MUTE ({}%)", self.sound.volume)
+                } else {
+                    format!("{}%", self.sound.volume)
+                }
+            }
+            SettingItem::SeekStep => format!("{}s", self.seek_secs),
+            SettingItem::Shuffle => if self.shuffle { "On" } else { "Off" }.into(),
+            SettingItem::Repeat => match self.repeat {
+                Repeat::Off => "Off",
+                Repeat::All => "Queue",
+                Repeat::One => "Track",
+            }
+            .into(),
+            SettingItem::Autoplay => if self.autoplay { "On" } else { "Off" }.into(),
+            SettingItem::ArtMode => self
+                .art_mode
+                .label()
+                .strip_prefix("Art: ")
+                .unwrap_or(self.art_mode.label())
+                .into(),
+            SettingItem::Motion => if self.motion { "On" } else { "Low-power" }.into(),
+            SettingItem::Sparkles => if self.sparkles { "On" } else { "Off" }.into(),
+            SettingItem::Spectrum => if self.fft_enabled { "On" } else { "Off" }.into(),
+            SettingItem::LyricMode => self.lyric_mode.pill().into(),
+            SettingItem::CodeLang => match self.code_lang {
+                CodeLang::Rust => "Rust",
+                CodeLang::Python => "Python",
+                CodeLang::JavaScript => "JavaScript",
+            }
+            .into(),
+            SettingItem::TrackSync => {
+                if self.lyric_track().is_none() {
+                    "No track".into()
+                } else {
+                    let ms = self.lyric_offset_ms();
+                    if ms == 0 {
+                        "0.00s".into()
+                    } else {
+                        format!("{:+.2}s", ms as f64 / 1000.0)
+                    }
+                }
+            }
+            SettingItem::DiscordRpc => {
+                if cfg!(target_os = "linux") {
+                    if self.discord_rpc { "On" } else { "Off" }.into()
+                } else {
+                    "Linux only".into()
+                }
+            }
+            SettingItem::ClearHistory => {
+                let n = self.saved.search_history.len();
+                if n == 0 {
+                    "Empty".into()
+                } else {
+                    format!("{n} saved")
+                }
+            }
+            SettingItem::ClearOffsets => {
+                let n = self.saved.lyric_offsets.len();
+                if n == 0 {
+                    "Empty".into()
+                } else {
+                    format!("{n} saved")
+                }
+            }
+            SettingItem::ResetPrefs => "Defaults".into(),
+            SettingItem::SignOut => "Lock app".into(),
+        }
+    }
+
+    pub fn click_setting(&mut self, idx: usize, dir: i8) {
+        if !self.live || !self.settings || idx >= SETTING_ITEMS.len() {
+            return;
+        }
+        let item = SETTING_ITEMS[idx];
+        if item.confirm_on_click() && self.settings_cursor != idx {
+            self.settings_cursor = idx;
+            self.status = format!("Click again or press Enter to run: {}.", item.label());
+            return;
+        }
+        self.settings_cursor = idx;
+        self.adjust_setting(idx, dir);
+    }
+
+    pub fn adjust_setting(&mut self, idx: usize, dir: i8) {
+        let Some(&item) = SETTING_ITEMS.get(idx) else {
+            return;
+        };
+        if !self.live {
+            return;
+        }
+        match item {
+            SettingItem::Volume => {
+                if dir == 0 {
+                    self.toggle_mute();
+                } else {
+                    self.volume(if dir < 0 { -5 } else { 5 });
+                }
+            }
+            SettingItem::SeekStep => {
+                self.seek_secs =
+                    state::step_seek_secs(self.seek_secs, if dir < 0 { -1 } else { 1 });
+                self.status = format!("Seek step: {}s.", self.seek_secs);
+                self.save_state();
+            }
+            SettingItem::Shuffle => self.toggle_shuffle(),
+            SettingItem::Repeat => {
+                if dir < 0 {
+                    self.repeat = self.repeat.next();
+                }
+                self.cycle_repeat();
+            }
+            SettingItem::Autoplay => self.toggle_autoplay(),
+            SettingItem::ArtMode => {
+                if dir < 0 {
+                    for _ in 0..3 {
+                        self.art_mode = self.art_mode.next();
+                    }
+                }
+                self.cycle_art_mode();
+            }
+            SettingItem::Motion => {
+                self.motion = !self.motion;
+                self.status = if self.motion {
+                    "Motion enabled."
+                } else {
+                    "Motion paused (low-power)."
+                }
+                .into();
+                self.save_state();
+            }
+            SettingItem::Sparkles => {
+                self.sparkles = !self.sparkles;
+                self.status = if self.sparkles {
+                    "Background sparkles on."
+                } else {
+                    "Background sparkles off."
+                }
+                .into();
+                self.save_state();
+            }
+            SettingItem::Spectrum => {
+                self.fft_enabled = !self.fft_enabled;
+                if !self.fft_enabled {
+                    self.spectrum.set_active(false);
+                    self.bands = None;
+                }
+                self.status = if self.fft_enabled {
+                    "Live FFT spectrum on."
+                } else {
+                    "Live FFT spectrum off."
+                }
+                .into();
+                self.save_state();
+            }
+            SettingItem::LyricMode => {
+                let target = if dir < 0 {
+                    self.lyric_mode.next().next()
+                } else {
+                    self.lyric_mode.next()
+                };
+                self.set_lyric_mode(target);
+            }
+            SettingItem::CodeLang => {
+                if dir < 0 {
+                    self.code_lang = self.code_lang.next();
+                }
+                self.cycle_code_lang();
+            }
+            SettingItem::TrackSync => {
+                if self.lyric_track().is_none() {
+                    self.status = "Select or play a track to adjust lyric offset.".into();
+                } else if dir == 0 {
+                    self.nudge_lyric_offset(0);
+                } else {
+                    self.nudge_lyric_offset(if dir < 0 { -250 } else { 250 });
+                }
+            }
+            SettingItem::DiscordRpc => {
+                if !cfg!(target_os = "linux") {
+                    self.status = "Discord IPC is only supported on Linux.".into();
+                    return;
+                }
+                self.discord_rpc = !self.discord_rpc;
+                self.status = if self.discord_rpc {
+                    "Discord Rich Presence on."
+                } else {
+                    "Discord Rich Presence off."
+                }
+                .into();
+                self.save_state();
+            }
+            SettingItem::ClearHistory if dir == 0 => {
+                let n = self.saved.search_history.len();
+                self.saved.search_history.clear();
+                self.history_idx = None;
+                self.save_state();
+                self.status = if n == 0 {
+                    "Search history is already empty.".into()
+                } else {
+                    format!(
+                        "Cleared {n} search history item{}.",
+                        if n == 1 { "" } else { "s" }
+                    )
+                };
+            }
+            SettingItem::ClearOffsets if dir == 0 => {
+                let n = self.saved.lyric_offsets.len();
+                self.saved.lyric_offsets.clear();
+                self.save_state();
+                self.status = if n == 0 {
+                    "No saved lyric offsets to clear.".into()
+                } else {
+                    format!(
+                        "Cleared {n} saved lyric offset{}.",
+                        if n == 1 { "" } else { "s" }
+                    )
+                };
+            }
+            SettingItem::ResetPrefs if dir == 0 => {
+                self.reset_preferences();
+            }
+            SettingItem::SignOut if dir == 0 => {
+                self.logout();
+            }
+            _ => (),
+        }
+    }
+
+    fn reset_preferences(&mut self) {
+        self.saved.reset_preferences();
+        self.motion = self.saved.motion;
+        self.sparkles = self.saved.sparkles;
+        self.fft_enabled = self.saved.fft_enabled;
+        self.seek_secs = self.saved.seek_secs;
+        self.discord_rpc = self.saved.discord_rpc;
+        self.shuffle = self.saved.shuffle;
+        self.repeat = self.saved.repeat;
+        self.autoplay = self.saved.autoplay;
+        self.art_mode = self.saved.art_mode;
+        self.lyric_mode = self.saved.lyric_mode;
+        self.code_lang = self.saved.code_lang;
+        self.audio.set_volume(self.saved.volume);
+        if self.sound.muted != self.saved.muted {
+            self.audio.toggle_mute();
+        }
+        self.sound = self.audio.snapshot();
+        self.save_state();
+        self.status = "Preferences restored to defaults.".into();
     }
 
     pub fn back(&mut self) {
@@ -1972,6 +2493,8 @@ impl Deck {
         }
         if self.help {
             self.help = false;
+        } else if self.settings {
+            self.settings = false;
         } else if self.zen {
             self.zen = false;
             self.lyric_scroll = 0;
@@ -1986,7 +2509,13 @@ impl Deck {
     }
 
     pub fn click_item(&mut self, at: usize) {
-        if !self.live || self.help || self.lyrics_open || self.zen || at >= self.count() {
+        if !self.live
+            || self.help
+            || self.settings
+            || self.lyrics_open
+            || self.zen
+            || at >= self.count()
+        {
             return;
         }
         self.input = None;
@@ -2035,12 +2564,38 @@ impl Deck {
         if self.live {
             self.audio.volume(delta);
             self.sound = self.audio.snapshot();
+            self.show_vol_hud();
+            self.save_state();
+        }
+    }
+
+    pub fn set_volume(&mut self, value: i32) {
+        if self.live {
+            self.audio.set_volume(value);
+            self.sound = self.audio.snapshot();
+            self.show_vol_hud();
+            self.save_state();
+        }
+    }
+
+    pub fn set_volume_fraction(&mut self, fraction: f64) {
+        let pct = (fraction.clamp(0.0, 1.0) * 100.0).round() as i32;
+        self.set_volume(pct);
+    }
+
+    pub fn toggle_mute(&mut self) {
+        if self.live {
+            self.audio.toggle_mute();
+            self.sound = self.audio.snapshot();
+            self.show_vol_hud();
             self.save_state();
         }
     }
 
     pub fn scroll(&mut self, delta: isize) {
-        if self.live && !self.help && self.input.is_none() {
+        if self.live && self.settings && self.input.is_none() {
+            self.settings_step(delta.signum());
+        } else if self.live && !self.help && self.input.is_none() {
             self.move_by(delta);
         }
     }
@@ -2054,6 +2609,66 @@ impl Deck {
     pub fn trigger_retry(&mut self) {
         if self.live {
             self.retry();
+        }
+    }
+
+    pub fn sign_in_browser(&mut self) {
+        if self.live || self.busy {
+            return;
+        }
+        self.input = None;
+        self.editor.clear();
+        self.busy = true;
+        self.browser_auth = true;
+        self.status = "Opening browser window for YouTube Music sign-in...".into();
+        let c = Arc::new(AtomicBool::new(false));
+        self.cancel = Some(c.clone());
+        self.request(Request::LoginBrowser(c));
+    }
+
+    pub fn sign_in_oauth(&mut self) {
+        if self.live || self.busy {
+            return;
+        }
+        self.input = None;
+        self.editor.clear();
+        self.busy = true;
+        self.browser_auth = false;
+        self.status = "Requesting device code...".into();
+        let c = Arc::new(AtomicBool::new(false));
+        self.cancel = Some(c.clone());
+        self.request(Request::Login(c));
+    }
+
+    pub fn open_cookie_input(&mut self) {
+        if !self.live && !self.busy {
+            self.edit(Input::Cookie);
+            self.status =
+                "Paste Cookie header or Copy as cURL from music.youtube.com, then press Enter."
+                    .into();
+        }
+    }
+
+    pub fn open_client_input(&mut self) {
+        if !self.live && !self.busy {
+            self.edit(Input::Client);
+            self.status = "Enter path to Google OAuth client JSON, then press Enter.".into();
+        }
+    }
+
+    pub fn open_verify_url(&mut self) {
+        if let Some((url, _)) = &self.code {
+            if open::that_detached(url).is_err() {
+                self.status = "Open the verification URL manually.".into();
+            }
+        }
+    }
+
+    pub fn cancel_auth(&mut self) {
+        if let Some(c) = &self.cancel {
+            c.store(true, Ordering::Relaxed);
+            self.code = None;
+            self.status = "Cancelling...".into();
         }
     }
 
@@ -2088,9 +2703,7 @@ impl Deck {
                 }
             }
             MprisCmd::SetVolume(pct) => {
-                self.audio.set_volume(pct);
-                self.sound = self.audio.snapshot();
-                self.save_state();
+                self.set_volume(pct);
             }
             MprisCmd::SetShuffle(on) => {
                 if self.shuffle != on {
@@ -2189,6 +2802,12 @@ impl Deck {
                                 self.status = "Importing client...".into();
                                 self.request(Request::Import(text.trim_matches('"').to_owned()));
                             }
+                            Input::Cookie if !self.live => {
+                                self.busy = true;
+                                self.browser_auth = false;
+                                self.status = "Verifying YouTube Music cookie...".into();
+                                self.request(Request::LoginCookie(text));
+                            }
                             _ => (),
                         }
                     }
@@ -2220,26 +2839,12 @@ impl Deck {
         }
         if !self.live {
             match code {
-                Char('i') if !self.busy => self.edit(Input::Client),
-                Enter if !self.busy => {
-                    self.busy = true;
-                    self.status = "Requesting device code...".into();
-                    let c = Arc::new(AtomicBool::new(false));
-                    self.cancel = Some(c.clone());
-                    self.request(Request::Login(c));
-                }
-                Char('b') if self.code.is_some() => {
-                    if open::that_detached(&self.code.as_ref().unwrap().0).is_err() {
-                        self.status = "Open the verification URL manually.".into();
-                    }
-                }
-                Esc => {
-                    if let Some(c) = &self.cancel {
-                        c.store(true, Ordering::Relaxed);
-                        self.code = None;
-                        self.status = "Cancelling...".into();
-                    }
-                }
+                Enter if !self.busy => self.sign_in_browser(),
+                Char('c') if !self.busy => self.open_cookie_input(),
+                Char('o') if !self.busy => self.sign_in_oauth(),
+                Char('i') if !self.busy => self.open_client_input(),
+                Char('b') if self.code.is_some() => self.open_verify_url(),
+                Esc => self.cancel_auth(),
                 _ => (),
             }
             return false;
@@ -2249,12 +2854,35 @@ impl Deck {
             return false;
         }
         if code == Char('?') {
-            self.help = !self.help;
+            self.toggle_help();
+            return false;
+        }
+        if matches!(code, Char(',' | '6')) {
+            self.toggle_settings();
             return false;
         }
         if self.help {
             if code == Esc {
                 self.help = false;
+            }
+            return false;
+        }
+        if self.settings {
+            match code {
+                Esc | Backspace => self.settings = false,
+                Up | Char('k') => self.settings_step(-1),
+                Down | Char('j') => self.settings_step(1),
+                PageUp => self.settings_step(-5),
+                PageDown => self.settings_step(5),
+                Home => self.settings_cursor = 0,
+                End => self.settings_cursor = SETTING_ITEMS.len().saturating_sub(1),
+                Left | Char('h') => self.adjust_setting(self.settings_cursor, -1),
+                Right | Char('l') => self.adjust_setting(self.settings_cursor, 1),
+                Enter | Char(' ') => self.adjust_setting(self.settings_cursor, 0),
+                Char('+') | Char('=') => self.volume(5),
+                Char('-') | Char('_') => self.volume(-5),
+                Char('x') | Char('0') => self.toggle_mute(),
+                _ => (),
             }
             return false;
         }
@@ -2282,6 +2910,8 @@ impl Deck {
             Char('[') => self.nudge_lyric_offset(-250),
             Char(']') => self.nudge_lyric_offset(250),
             Char('\\') => self.nudge_lyric_offset(0),
+            Up if key.modifiers.contains(KeyModifiers::SHIFT) => self.volume(5),
+            Down if key.modifiers.contains(KeyModifiers::SHIFT) => self.volume(-5),
             Up => self.move_by(-1),
             Down => self.move_by(1),
             PageUp => self.move_by(-8),
@@ -2355,10 +2985,11 @@ impl Deck {
             Char(' ') => self.toggle_play(),
             Left if self.page == Page::Albums && !self.lyrics_open && !self.zen => self.move_by(-1),
             Right if self.page == Page::Albums && !self.lyrics_open && !self.zen => self.move_by(1),
-            Left => self.audio.seek(-5),
-            Right => self.audio.seek(5),
+            Left => self.audio.seek(-self.seek_secs),
+            Right => self.audio.seek(self.seek_secs),
             Char('+') | Char('=') => self.volume(5),
-            Char('-') => self.volume(-5),
+            Char('-') | Char('_') => self.volume(-5),
+            Char('x') | Char('0') => self.toggle_mute(),
             _ => (),
         }
         false
@@ -2734,5 +3365,182 @@ mod tests {
         assert_eq!(d.queue.tracks.len(), 3);
         assert_eq!(d.queue.upcoming_count(), 2);
         assert_eq!(d.queue.context_label.as_deref(), Some("Test Album"));
+    }
+
+    #[test]
+    fn volume_keys_slider_fraction_mute_and_hud_work() {
+        let mut d = Deck::new_for_test();
+        d.live = true;
+        assert_eq!(d.sound.volume, 80);
+        assert!(!d.sound.muted);
+        assert!(!d.vol_hud_active());
+
+        d.key(ch('-'));
+        assert_eq!(d.sound.volume, 75);
+        assert!(d.vol_hud_active());
+
+        d.key(KeyEvent::new(KeyCode::Up, KeyModifiers::SHIFT));
+        assert_eq!(d.sound.volume, 80);
+
+        d.key(KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT));
+        assert_eq!(d.sound.volume, 75);
+
+        d.key(ch('x'));
+        assert!(d.sound.muted);
+        assert_eq!(d.sound.volume, 75);
+
+        // Raising volume automatically unmutes.
+        d.key(ch('+'));
+        assert!(!d.sound.muted);
+        assert_eq!(d.sound.volume, 80);
+
+        // '0' also toggles mute cleanly.
+        d.key(ch('0'));
+        assert!(d.sound.muted);
+        d.set_volume_fraction(0.42);
+        assert!(!d.sound.muted);
+        assert_eq!(d.sound.volume, 42);
+        d.set_volume_fraction(1.5);
+        assert_eq!(d.sound.volume, 100);
+        d.set_volume_fraction(-0.5);
+        assert_eq!(d.sound.volume, 0);
+    }
+
+    #[test]
+    fn gate_supports_direct_browser_cookie_masking_and_legacy_oauth() {
+        let (tx, work) = mpsc::channel();
+        let (_, rx) = mpsc::channel();
+        let mut d = Deck::with_channels(tx, rx, Arc::default());
+        d.receive(Reply::Restored(Ok(false)));
+        assert!(!d.busy && !d.live);
+
+        // Enter starts direct browser login (no JSON).
+        d.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(d.busy && d.browser_auth);
+        let cancel = match work.recv().unwrap() {
+            Request::LoginBrowser(c) => c,
+            _ => panic!("expected Request::LoginBrowser on Enter"),
+        };
+        d.receive(Reply::AuthStatus("Sign in to Google...".into()));
+        assert_eq!(d.status, "Sign in to Google...");
+        d.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(cancel.load(Ordering::Relaxed));
+        d.receive(Reply::Signed(Err(MusicError::Other("Sign-in cancelled."))));
+        assert!(!d.busy && !d.browser_auth);
+
+        // C opens masked cookie/cURL paste bar without leaking secret text to screen.
+        d.key(ch('c'));
+        assert_eq!(d.input, Some(Input::Cookie));
+        d.paste("SAPISID=super_secret_token_value; SID=1");
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(90, 26)).unwrap();
+        let mut hits = Vec::new();
+        let mut disc = crate::sleeve::DiscHit::default();
+        terminal
+            .draw(|f| crate::screen::draw(f, &d, &crate::media::Media::new(), &mut hits, &mut disc))
+            .unwrap();
+        let rendered: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(rendered.contains("Cookie / cURL >"));
+        assert!(!rendered.contains("super_secret_token_value"));
+        d.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(
+            work.recv().unwrap(),
+            Request::LoginCookie(raw) if raw.contains("SAPISID=super_secret_token_value")
+        ));
+        d.receive(Reply::Signed(Err(MusicError::Other("failed"))));
+
+        // O keeps legacy OAuth device flow reachable.
+        d.key(ch('o'));
+        assert!(d.busy && !d.browser_auth);
+        assert!(matches!(work.recv().unwrap(), Request::Login(_)));
+    }
+
+    #[test]
+    fn settings_panel_adjusts_prefs_clears_data_resets_defaults_and_renders_monochrome() {
+        let mut d = Deck::new_for_test();
+        d.live = true;
+        d.session_kind = "Browser cookie (web.json)";
+        d.saved.record_search("Nocturne");
+        d.saved.set_offset("abcdefghijk", 500);
+        d.queue.start_single(track("Keeper"));
+
+        d.key(ch(','));
+        assert!(d.settings);
+        assert_eq!(d.settings_cursor, 0);
+        d.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        d.key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        assert_eq!(d.seek_secs, 10);
+
+        let sp_idx = SETTING_ITEMS
+            .iter()
+            .position(|&i| i == SettingItem::Sparkles)
+            .unwrap();
+        let fft_idx = SETTING_ITEMS
+            .iter()
+            .position(|&i| i == SettingItem::Spectrum)
+            .unwrap();
+        d.adjust_setting(sp_idx, 1);
+        d.adjust_setting(fft_idx, 1);
+        assert!(!d.sparkles && !d.fft_enabled);
+
+        for (w, h) in [(112, 32), (44, 14)] {
+            let mut terminal =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+            let mut hits = Vec::new();
+            let mut disc = crate::sleeve::DiscHit::default();
+            terminal
+                .draw(|f| {
+                    crate::screen::draw(f, &d, &crate::media::Media::new(), &mut hits, &mut disc)
+                })
+                .unwrap();
+            let buf = terminal.backend().buffer();
+            for cell in &buf.content {
+                if let ratatui::style::Color::Rgb(r, g, b) = cell.fg {
+                    assert_eq!((r, g), (g, b), "non-monochrome fg in settings");
+                }
+                if let ratatui::style::Color::Rgb(r, g, b) = cell.bg {
+                    assert_eq!((r, g), (g, b), "non-monochrome bg in settings");
+                }
+            }
+            let text: String = buf.content.iter().map(|c| c.symbol()).collect();
+            assert!(text.contains("Settings"));
+            if w >= 94 {
+                assert!(text.contains("Browser cookie (web.json)"));
+            }
+        }
+
+        let ch_idx = SETTING_ITEMS
+            .iter()
+            .position(|&i| i == SettingItem::ClearHistory)
+            .unwrap();
+        d.click_setting(ch_idx, 0);
+        assert_eq!(d.search_history_len(), 1);
+        d.click_setting(ch_idx, 0);
+        assert_eq!(d.search_history_len(), 0);
+
+        let co_idx = SETTING_ITEMS
+            .iter()
+            .position(|&i| i == SettingItem::ClearOffsets)
+            .unwrap();
+        d.adjust_setting(co_idx, 0);
+        assert_eq!(d.lyric_offsets_len(), 0);
+
+        let rp_idx = SETTING_ITEMS
+            .iter()
+            .position(|&i| i == SettingItem::ResetPrefs)
+            .unwrap();
+        d.adjust_setting(rp_idx, 0);
+        assert!(d.live && d.queue.tracks.len() == 1);
+        assert_eq!(d.seek_secs, 5);
+        assert!(d.sparkles && d.fft_enabled);
+
+        d.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!d.settings);
     }
 }

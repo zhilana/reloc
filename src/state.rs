@@ -16,6 +16,25 @@ const STATE_LIMIT: usize = 256 * 1024;
 const MAX_HISTORY: usize = 30;
 const MAX_OFFSETS: usize = 500;
 const MAX_QUEUE: usize = 200;
+pub const SEEK_STEPS: [i64; 4] = [5, 10, 15, 30];
+
+pub fn normalize_seek_secs(secs: i64) -> i64 {
+    SEEK_STEPS
+        .into_iter()
+        .min_by_key(|&s| (s - secs).abs())
+        .unwrap_or(5)
+}
+
+pub fn step_seek_secs(current: i64, dir: i8) -> i64 {
+    let idx = SEEK_STEPS.iter().position(|&s| s == current).unwrap_or(0);
+    let len = SEEK_STEPS.len();
+    let next = if dir < 0 {
+        (idx + len - 1) % len
+    } else {
+        (idx + 1) % len
+    };
+    SEEK_STEPS[next]
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Repeat {
@@ -230,7 +249,13 @@ impl CodeLang {
 #[derive(Debug, Clone)]
 pub struct SavedState {
     pub volume: i32,
+    pub muted: bool,
     pub motion: bool,
+    pub sparkles: bool,
+    pub fft_enabled: bool,
+    pub seek_secs: i64,
+    pub discord_rpc: bool,
+    pub discord_client_id: Option<String>,
     pub shuffle: bool,
     pub repeat: Repeat,
     pub autoplay: bool,
@@ -247,7 +272,13 @@ impl Default for SavedState {
     fn default() -> Self {
         Self {
             volume: 80,
+            muted: false,
             motion: true,
+            sparkles: true,
+            fft_enabled: true,
+            seek_secs: 5,
+            discord_rpc: true,
+            discord_client_id: None,
             shuffle: false,
             repeat: Repeat::Off,
             autoplay: true,
@@ -298,15 +329,31 @@ impl SavedState {
         self.queue_current = None;
         self.search_history.clear();
     }
+
+    pub fn reset_preferences(&mut self) {
+        let defaults = Self::default();
+        self.volume = defaults.volume;
+        self.muted = defaults.muted;
+        self.motion = defaults.motion;
+        self.sparkles = defaults.sparkles;
+        self.fft_enabled = defaults.fft_enabled;
+        self.seek_secs = defaults.seek_secs;
+        self.discord_rpc = defaults.discord_rpc;
+        self.shuffle = defaults.shuffle;
+        self.repeat = defaults.repeat;
+        self.autoplay = defaults.autoplay;
+        self.art_mode = defaults.art_mode;
+        self.lyric_mode = defaults.lyric_mode;
+        self.code_lang = defaults.code_lang;
+    }
+}
+
+pub fn config_dir() -> Option<PathBuf> {
+    Some(BaseDirs::new()?.config_dir().join("reloc"))
 }
 
 fn state_path() -> Option<PathBuf> {
-    Some(
-        BaseDirs::new()?
-            .config_dir()
-            .join("reloc")
-            .join("state.json"),
-    )
+    Some(config_dir()?.join("state.json"))
 }
 
 pub fn load() -> SavedState {
@@ -336,8 +383,30 @@ fn load_from(path: &Path) -> SavedState {
     if let Some(vol) = v["volume"].as_i64() {
         s.volume = (vol as i32).clamp(0, 100);
     }
+    if let Some(muted) = v["muted"].as_bool() {
+        s.muted = muted;
+    }
     if let Some(m) = v["motion"].as_bool() {
         s.motion = m;
+    }
+    if let Some(sp) = v["sparkles"].as_bool() {
+        s.sparkles = sp;
+    }
+    if let Some(fft) = v["fft_enabled"].as_bool() {
+        s.fft_enabled = fft;
+    }
+    if let Some(step) = v["seek_secs"].as_i64() {
+        s.seek_secs = normalize_seek_secs(step);
+    }
+    if let Some(rpc) = v["discord_rpc"].as_bool() {
+        s.discord_rpc = rpc;
+    }
+    if let Some(cid) = v["discord_client_id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|id| crate::discord::valid_client_id(id))
+    {
+        s.discord_client_id = Some(cid.to_owned());
     }
     if let Some(sh) = v["shuffle"].as_bool() {
         s.shuffle = sh;
@@ -444,7 +513,13 @@ fn save_to(path: &Path, state: &SavedState) -> std::io::Result<()> {
     let payload = json!({
         "schema": 3,
         "volume": state.volume.clamp(0, 100),
+        "muted": state.muted,
         "motion": state.motion,
+        "sparkles": state.sparkles,
+        "fft_enabled": state.fft_enabled,
+        "seek_secs": normalize_seek_secs(state.seek_secs),
+        "discord_rpc": state.discord_rpc,
+        "discord_client_id": state.discord_client_id,
         "shuffle": state.shuffle,
         "repeat": state.repeat.as_str(),
         "autoplay": state.autoplay,
@@ -481,6 +556,12 @@ mod tests {
         let path = dir.path().join("state.json");
         let mut s = SavedState::default();
         s.volume = 65;
+        s.muted = true;
+        s.sparkles = false;
+        s.fft_enabled = false;
+        s.seek_secs = 15;
+        s.discord_rpc = false;
+        s.discord_client_id = Some("1534155470489518232".into());
         s.shuffle = true;
         s.repeat = Repeat::One;
         s.autoplay = false;
@@ -504,6 +585,15 @@ mod tests {
 
         let loaded = load_from(&path);
         assert_eq!(loaded.volume, 65);
+        assert!(loaded.muted);
+        assert!(!loaded.sparkles);
+        assert!(!loaded.fft_enabled);
+        assert_eq!(loaded.seek_secs, 15);
+        assert!(!loaded.discord_rpc);
+        assert_eq!(
+            loaded.discord_client_id.as_deref(),
+            Some("1534155470489518232")
+        );
         assert!(loaded.shuffle);
         assert_eq!(loaded.repeat, Repeat::One);
         assert!(!loaded.autoplay);

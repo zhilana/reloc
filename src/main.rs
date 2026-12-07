@@ -1,5 +1,6 @@
 mod audio;
 mod deck;
+mod discord;
 mod editor;
 mod lyric_view;
 mod lyrics;
@@ -19,8 +20,10 @@ use crossterm::{
     execute,
 };
 use deck::Deck;
+use discord::DiscordRpc;
 use media::Media;
 use mpris::Mpris;
+use ratatui::layout::Rect;
 use screen::{Action, Hit};
 use sleeve::DiscHit;
 use std::{
@@ -164,23 +167,67 @@ mod signal {
     }
 }
 
-fn handle_mouse(deck: &mut Deck, hits: &[Hit], disc_hit: DiscHit, mouse: MouseEvent) -> bool {
+fn vol_fraction(bar: Rect, col: u16) -> f64 {
+    let span = bar.width.saturating_sub(1).max(1) as f64;
+    (col.saturating_sub(bar.x) as f64 / span).clamp(0.0, 1.0)
+}
+
+fn over_volume(hits: &[Hit], col: u16, row: u16) -> bool {
+    let pos = (col, row).into();
+    hits.iter().rev().any(|h| {
+        h.area.contains(pos)
+            && matches!(
+                h.action,
+                Action::VolBar | Action::VolMute | Action::VolDown | Action::VolUp
+            )
+    })
+}
+
+fn handle_mouse(
+    deck: &mut Deck,
+    hits: &[Hit],
+    disc_hit: DiscHit,
+    vol_drag: &mut Option<Rect>,
+    mouse: MouseEvent,
+) -> bool {
     match mouse.kind {
         MouseEventKind::Moved => deck.disc_hover(mouse.column, mouse.row, disc_hit),
-        MouseEventKind::Drag(MouseButton::Left) => deck.disc_drag(mouse.column, mouse.row),
-        MouseEventKind::Up(MouseButton::Left) => deck.disc_up(),
+        MouseEventKind::Drag(MouseButton::Left) => {
+            if let Some(bar) = *vol_drag {
+                deck.set_volume_fraction(vol_fraction(bar, mouse.column));
+                true
+            } else {
+                deck.disc_drag(mouse.column, mouse.row)
+            }
+        }
+        MouseEventKind::Up(MouseButton::Left) => {
+            if vol_drag.take().is_some() {
+                true
+            } else {
+                deck.disc_up()
+            }
+        }
         MouseEventKind::Down(MouseButton::Right) => {
             deck.disc_down(mouse.column, mouse.row, true, disc_hit)
         }
         MouseEventKind::ScrollUp => {
-            deck.scroll(if deck.lyrics_open || deck.zen { -3 } else { -1 });
+            if over_volume(hits, mouse.column, mouse.row) {
+                deck.volume(5);
+            } else {
+                deck.scroll(if deck.lyrics_open || deck.zen { -3 } else { -1 });
+            }
             true
         }
         MouseEventKind::ScrollDown => {
-            deck.scroll(if deck.lyrics_open || deck.zen { 3 } else { 1 });
+            if over_volume(hits, mouse.column, mouse.row) {
+                deck.volume(-5);
+            } else {
+                deck.scroll(if deck.lyrics_open || deck.zen { 3 } else { 1 });
+            }
             true
         }
         MouseEventKind::Down(MouseButton::Left) => {
+            *vol_drag = None;
             if deck.disc_down(mouse.column, mouse.row, false, disc_hit) {
                 return true;
             }
@@ -196,6 +243,8 @@ fn handle_mouse(deck: &mut Deck, hits: &[Hit], disc_hit: DiscHit, mouse: MouseEv
                 Action::Lyrics => deck.toggle_lyrics(),
                 Action::Zen => deck.toggle_zen(),
                 Action::Help => deck.toggle_help(),
+                Action::Settings => deck.toggle_settings(),
+                Action::Setting(idx, dir) => deck.click_setting(idx, dir),
                 Action::Back => deck.back(),
                 Action::Search(scope) => deck.open_search(scope),
                 Action::Item(i) => deck.click_item(i),
@@ -211,6 +260,11 @@ fn handle_mouse(deck: &mut Deck, hits: &[Hit], disc_hit: DiscHit, mouse: MouseEv
                 }
                 Action::VolDown => deck.volume(-5),
                 Action::VolUp => deck.volume(5),
+                Action::VolMute => deck.toggle_mute(),
+                Action::VolBar => {
+                    *vol_drag = Some(hit.area);
+                    deck.set_volume_fraction(vol_fraction(hit.area, mouse.column));
+                }
                 Action::ToggleLike => deck.toggle_like(),
                 Action::ToggleShuffle => deck.toggle_shuffle(),
                 Action::CycleRepeat => deck.cycle_repeat(),
@@ -220,6 +274,12 @@ fn handle_mouse(deck: &mut Deck, hits: &[Hit], disc_hit: DiscHit, mouse: MouseEv
                 Action::SetCodeLang(lang) => deck.set_code_lang(lang),
                 Action::CycleCodeLang => deck.cycle_code_lang(),
                 Action::Retry => deck.trigger_retry(),
+                Action::SignInBrowser => deck.sign_in_browser(),
+                Action::PasteCookie => deck.open_cookie_input(),
+                Action::SignInOAuth => deck.sign_in_oauth(),
+                Action::ImportClient => deck.open_client_input(),
+                Action::OpenVerifyUrl => deck.open_verify_url(),
+                Action::CancelAuth => deck.cancel_auth(),
             }
             true
         }
@@ -237,7 +297,7 @@ fn handle_cli() -> Result<bool, io::Error> {
             println!(
                 "Reloc {} — Monochrome ASCII YouTube Music player\n\n\
                  Usage:\n  reloc            Open Reloc in your terminal\n  reloc --version  Show version\n  reloc --help     Show this help\n\n\
-                 Shortcuts: / Search, 1 Library, 2 Albums, 3 Playlists, 4 Queue, 5/Y Lyrics, T Lyric style, E Code lang, Z Zen, V Art, S Shuffle, O Repeat, U Autoplay, H Like, [ / ] Sync offset, Q Quit.",
+                 Shortcuts: / Search, 1 Library, 2 Albums, 3 Playlists, 4 Queue, 5/Y Lyrics, 6/, Settings, T Lyric style, E Code lang, Z Zen, V Art, S Shuffle, O Repeat, U Autoplay, H Like, + / - Volume, X / 0 Mute, [ / ] Sync offset, Q Quit.",
                 env!("CARGO_PKG_VERSION")
             );
             Ok(true)
@@ -267,8 +327,10 @@ fn main() -> io::Result<()> {
     let mut deck = Deck::new();
     let mut media = Media::new();
     let mut mpris = Mpris::new();
+    let mut discord = DiscordRpc::new();
     let mut hits = Vec::new();
     let mut disc_hit = DiscHit::default();
+    let mut vol_drag: Option<Rect> = None;
     let mut next = Instant::now();
     let mut dirty = true;
 
@@ -290,6 +352,7 @@ fn main() -> io::Result<()> {
         if dirty || Instant::now() >= next {
             deck.update();
             mpris.sync(&deck);
+            discord.sync(&deck);
             let width = terminal.size().map(|s| s.width).unwrap_or(80);
             media.sync(&deck, width);
             if terminal
@@ -319,7 +382,7 @@ fn main() -> io::Result<()> {
                                 dirty = true;
                             }
                             Ok(Event::Mouse(mouse)) => {
-                                if handle_mouse(&mut deck, &hits, disc_hit, mouse) {
+                                if handle_mouse(&mut deck, &hits, disc_hit, &mut vol_drag, mouse) {
                                     dirty = true;
                                 }
                             }
@@ -352,6 +415,7 @@ fn main() -> io::Result<()> {
         }
     }
     drop(deck);
+    drop(discord);
     let _ = execute!(io::stdout(), DisableMouseCapture, DisableBracketedPaste);
     if ratatui::try_restore().is_err() {
         std::mem::forget(terminal);

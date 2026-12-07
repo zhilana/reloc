@@ -30,16 +30,18 @@ pub struct Snapshot {
     pub elapsed: f64,
     pub duration: f64,
     pub volume: i32,
+    pub muted: bool,
     pub error: String,
 }
 
 impl Snapshot {
-    fn idle(volume: i32) -> Self {
+    fn idle(volume: i32, muted: bool) -> Self {
         Self {
             state: State::Idle,
             elapsed: 0.,
             duration: 0.,
             volume,
+            muted,
             error: String::new(),
         }
     }
@@ -62,9 +64,9 @@ struct Track {
 }
 
 impl Track {
-    fn new(volume: i32) -> Self {
+    fn new(volume: i32, muted: bool) -> Self {
         Self {
-            snap: Snapshot::idle(volume),
+            snap: Snapshot::idle(volume, muted),
             request: 3,
             wanted_entry: None,
             event_entry: None,
@@ -75,7 +77,7 @@ impl Track {
 
     fn reset(&mut self) {
         let next = self.request + 1;
-        *self = Self::new(self.snap.volume);
+        *self = Self::new(self.snap.volume, self.snap.muted);
         self.request = next;
     }
 
@@ -261,7 +263,7 @@ struct Player {
 }
 
 impl Player {
-    fn start(volume: i32, output: Option<&str>) -> Result<Self, &'static str> {
+    fn start(volume: i32, muted: bool, output: Option<&str>) -> Result<Self, &'static str> {
         let mpv =
             executable("mpv").ok_or("Install mpv and add it to PATH or place it next to Reloc.")?;
         let ytdlp = executable("yt-dlp")
@@ -309,6 +311,7 @@ impl Player {
         .arg(socket)
         .arg(extractor)
         .arg(format!("--volume={volume}"))
+        .arg(if muted { "--mute=yes" } else { "--mute=no" })
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -445,7 +448,7 @@ impl Audio {
     pub fn new() -> Self {
         Self {
             player: None,
-            track: Track::new(80),
+            track: Track::new(80, false),
         }
     }
 
@@ -470,7 +473,7 @@ impl Audio {
     fn load(&mut self, url: &str, output: Option<&str>) {
         self.track.reset();
         if self.player.is_none() {
-            match Player::start(self.track.snap.volume, output) {
+            match Player::start(self.track.snap.volume, self.track.snap.muted, output) {
                 Ok(player) => self.player = Some(player),
                 Err(msg) => {
                     self.track.snap.fail(msg);
@@ -520,11 +523,31 @@ impl Audio {
     pub fn set_volume(&mut self, value: i32) {
         let value = value.clamp(0, 100);
         self.track.snap.volume = value;
+        if value > 0 && self.track.snap.muted {
+            self.track.snap.muted = false;
+            self.send(json!(["set_property", "mute", false]), 0);
+        }
         self.send(json!(["set_property", "volume", value]), 0);
     }
 
     pub fn volume(&mut self, delta: i32) {
         self.set_volume(self.track.snap.volume.saturating_add(delta));
+    }
+
+    pub fn set_muted(&mut self, muted: bool) {
+        self.track.snap.muted = muted;
+        self.send(json!(["set_property", "mute", muted]), 0);
+    }
+
+    pub fn toggle_mute(&mut self) {
+        if self.track.snap.muted {
+            self.set_muted(false);
+            if self.track.snap.volume == 0 {
+                self.set_volume(50);
+            }
+        } else {
+            self.set_muted(true);
+        }
     }
 
     pub fn stop(&mut self) {
@@ -549,7 +572,7 @@ mod tests {
 
     #[test]
     fn stale_eof_after_replace_or_stop_does_not_advance_the_queue() {
-        let mut track = Track::new(60);
+        let mut track = Track::new(60, false);
         for id in [12, 13] {
             track.reset();
             track.snap.state = State::Loading;
@@ -571,7 +594,7 @@ mod tests {
 
     #[test]
     fn extractor_errors_are_actionable_and_do_not_expose_logs() {
-        let mut track = Track::new(90);
+        let mut track = Track::new(90, false);
         track.snap.state = State::Loading;
         track.event(json!({"request_id":track.request,"data":{"playlist_entry_id":2}}));
         track.event(json!({"event":"start-file","playlist_entry_id":2}));
@@ -596,6 +619,37 @@ mod tests {
         audio.volume(i32::MIN);
         assert_eq!(audio.snapshot().volume, 0);
         assert!(audio.player.is_none());
+    }
+
+    #[test]
+    fn mute_preserves_volume_and_raising_volume_unmutes() {
+        let mut audio = Audio::new();
+        audio.set_volume(75);
+        assert!(!audio.snapshot().muted);
+
+        audio.toggle_mute();
+        let s = audio.snapshot();
+        assert!(s.muted);
+        assert_eq!(s.volume, 75);
+
+        audio.toggle_mute();
+        let s = audio.snapshot();
+        assert!(!s.muted);
+        assert_eq!(s.volume, 75);
+
+        audio.set_muted(true);
+        audio.volume(5);
+        let s = audio.snapshot();
+        assert!(!s.muted);
+        assert_eq!(s.volume, 80);
+
+        // Unmuting at 0% restores an audible default level.
+        audio.set_volume(0);
+        audio.set_muted(true);
+        audio.toggle_mute();
+        let s = audio.snapshot();
+        assert!(!s.muted);
+        assert_eq!(s.volume, 50);
     }
 
     // An HTML page rather than a direct media URL: mpv must actually invoke yt-dlp

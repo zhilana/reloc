@@ -23,7 +23,7 @@ impl Editor {
     pub fn insert(&mut self, text: &str) {
         let mut inserted = String::new();
         for ch in text.chars().filter(|c| !c.is_control()) {
-            if self.value.len() + inserted.len() + ch.len_utf8() > 8192 {
+            if self.value.len() + inserted.len() + ch.len_utf8() > 32768 {
                 break;
             }
             inserted.push(ch);

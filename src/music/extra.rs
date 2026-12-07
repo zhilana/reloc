@@ -6,7 +6,11 @@ use std::collections::HashMap;
 
 impl Music {
     pub fn playlists(&mut self) -> Result<Vec<Playlist>> {
-        if self.session.as_ref().ok_or(LOCKED)?.data_api {
+        let session = self.session.as_ref().ok_or(LOCKED)?;
+        if session.is_web() {
+            return self.web_playlists();
+        }
+        if session.is_data_api() {
             return self.data_playlists();
         }
         match self.web_playlists() {
@@ -16,7 +20,7 @@ impl Music {
                 issue: HttpIssue::InvalidArgument,
                 ..
             }) => {
-                self.session.as_mut().ok_or(LOCKED)?.data_api = true;
+                self.session.as_mut().ok_or(LOCKED)?.set_data_api();
                 self.data_playlists()
             }
             Err(e) => Err(e),
@@ -24,11 +28,19 @@ impl Music {
     }
 
     pub fn playlist_tracks(&mut self, playlist: &Playlist) -> Result<Vec<Track>> {
-        let data_api = self.session.as_ref().ok_or(LOCKED)?.data_api;
+        let session = self.session.as_ref().ok_or(LOCKED)?;
         if playlist.id.trim().is_empty() {
             return Ok(Vec::new());
         }
-        if data_api || !playlist.id.starts_with("VL") {
+        if session.is_web() {
+            let browse_id = if playlist.id.starts_with("VL") || playlist.id.starts_with("FE") {
+                playlist.id.clone()
+            } else {
+                format!("VL{}", playlist.id)
+            };
+            return self.web_playlist_tracks(&browse_id);
+        }
+        if session.is_data_api() || !playlist.id.starts_with("VL") {
             let clean = playlist.id.strip_prefix("VL").unwrap_or(&playlist.id);
             return self.data_playlist_tracks(clean);
         }
@@ -39,7 +51,7 @@ impl Music {
                 issue: HttpIssue::InvalidArgument,
                 ..
             }) => {
-                self.session.as_mut().ok_or(LOCKED)?.data_api = true;
+                self.session.as_mut().ok_or(LOCKED)?.set_data_api();
                 let clean = playlist.id.strip_prefix("VL").unwrap_or(&playlist.id);
                 self.data_playlist_tracks(clean)
             }
@@ -50,7 +62,9 @@ impl Music {
     /// Fetch YouTube Music Radio ("Up Next") candidates seeded by `video_id`.
     /// Uses `RDAMVM<id>` (audio-first mix) and merges `RD<id>` fallback for non-ATV uploads.
     pub fn up_next(&mut self, video_id: &str) -> Result<Vec<Track>> {
-        let data_api = self.session.as_ref().ok_or(LOCKED)?.data_api;
+        let session = self.session.as_ref().ok_or(LOCKED)?;
+        let is_web = session.is_web();
+        let data_api = session.is_data_api();
         if video_id.len() != 11 || !video_id.bytes().all(id_char) {
             return Ok(Vec::new());
         }
@@ -60,23 +74,23 @@ impl Music {
             "isAudioOnly": true,
             "enablePersistentPlaylistPanel": true,
         });
-        let page = if !data_api {
-            match self
-                .authorized(|wire, s| wire.ytm("next", body.clone(), Some(&s.grant.access), None))
-            {
+        let page = if is_web {
+            self.catalog("next", body.clone(), None)?
+        } else if !data_api {
+            match self.authorized(|wire, s| wire.ytm("next", body.clone(), s.ytm_auth(), None)) {
                 Ok(v) => v,
                 Err(MusicError::Http {
                     status: 400,
                     issue: HttpIssue::InvalidArgument,
                     ..
                 }) => {
-                    self.session.as_mut().ok_or(LOCKED)?.data_api = true;
-                    self.authorized(|wire, _| wire.ytm("next", body.clone(), None, None))?
+                    self.session.as_mut().ok_or(LOCKED)?.set_data_api();
+                    self.authorized(|wire, _| wire.ytm("next", body.clone(), YtmAuth::None, None))?
                 }
                 Err(e) => return Err(e),
             }
         } else {
-            self.authorized(|wire, _| wire.ytm("next", body.clone(), None, None))?
+            self.authorized(|wire, _| wire.ytm("next", body.clone(), YtmAuth::None, None))?
         };
         let mut tracks = parse_up_next(&page, video_id);
 
@@ -89,9 +103,14 @@ impl Music {
                 "isAudioOnly": true,
                 "enablePersistentPlaylistPanel": true,
             });
-            if let Ok(extra_page) =
-                self.authorized(|wire, _| wire.ytm("next", fallback_body.clone(), None, None))
-            {
+            let extra_res = if is_web {
+                self.catalog("next", fallback_body.clone(), None)
+            } else {
+                self.authorized(|wire, _| {
+                    wire.ytm("next", fallback_body.clone(), YtmAuth::None, None)
+                })
+            };
+            if let Ok(extra_page) = extra_res {
                 let mut seen: HashSet<String> = tracks.iter().map(|t| t.video_id.clone()).collect();
                 seen.insert(video_id.to_owned());
                 for t in parse_up_next(&extra_page, video_id) {
@@ -105,12 +124,17 @@ impl Music {
     }
 
     pub fn like_state(&mut self, video_id: &str) -> Result<bool> {
-        self.session.as_ref().ok_or(LOCKED)?;
+        let is_web = self.session.as_ref().ok_or(LOCKED)?.is_web();
         if video_id.len() != 11 || !video_id.bytes().all(id_char) {
             return Ok(false);
         }
+        if is_web {
+            let resp = self.catalog("next", json!({"videoId": video_id}), None)?;
+            return Ok(find_like_status(&resp) == Some("LIKE"));
+        }
         let resp = self.authorized(|wire, s| {
-            wire.data("videos/getRating", &[("id", video_id)], &s.grant.access)
+            let access = s.oauth_access().ok_or(LOCKED)?;
+            wire.data("videos/getRating", &[("id", video_id)], access)
         })?;
         Ok(resp["items"]
             .as_array()
@@ -120,16 +144,26 @@ impl Music {
     }
 
     pub fn set_like(&mut self, video_id: &str, liked: bool) -> Result<()> {
-        self.session.as_ref().ok_or(LOCKED)?;
+        let is_web = self.session.as_ref().ok_or(LOCKED)?.is_web();
         if video_id.len() != 11 || !video_id.bytes().all(id_char) {
             return Err(MusicError::Other("Invalid YouTube video ID."));
         }
+        if is_web {
+            let endpoint = if liked {
+                "like/like"
+            } else {
+                "like/removelike"
+            };
+            let _ = self.catalog(endpoint, json!({"target": {"videoId": video_id}}), None)?;
+            return Ok(());
+        }
         let rating = if liked { "like" } else { "none" };
         self.authorized(|wire, s| {
+            let access = s.oauth_access().ok_or(LOCKED)?;
             wire.data_post(
                 "videos/rate",
                 &[("id", video_id), ("rating", rating)],
-                &s.grant.access,
+                access,
             )
         })
     }
@@ -147,8 +181,10 @@ impl Music {
             if let Some(tok) = page.as_deref() {
                 params.push(("pageToken", tok));
             }
-            let data =
-                self.authorized(|wire, s| wire.data("playlists", &params, &s.grant.access))?;
+            let data = self.authorized(|wire, s| {
+                let access = s.oauth_access().ok_or(LOCKED)?;
+                wire.data("playlists", &params, access)
+            })?;
             if let Some(items) = data["items"].as_array() {
                 for item in items {
                     if let Some(p) = parse_data_playlist(item) {
@@ -180,8 +216,10 @@ impl Music {
             if let Some(tok) = page.as_deref() {
                 params.push(("pageToken", tok));
             }
-            let data =
-                self.authorized(|wire, s| wire.data("playlistItems", &params, &s.grant.access))?;
+            let data = self.authorized(|wire, s| {
+                let access = s.oauth_access().ok_or(LOCKED)?;
+                wire.data("playlistItems", &params, access)
+            })?;
             if let Some(items) = data["items"].as_array() {
                 for item in items {
                     if let Some(t) = parse_data_playlist_item(item) {
@@ -309,6 +347,25 @@ fn collect_web_playlists(v: &Value, out: &mut Vec<Playlist>) {
                     }
                 }
             }
+            if let Some(row) = map.get("musicResponsiveListItemRenderer") {
+                if let Some(id) = browse_id(row).filter(|id| id.starts_with("VL")) {
+                    let title = row
+                        .pointer(
+                            "/flexColumns/0/musicResponsiveListItemFlexColumnRenderer/text/runs",
+                        )
+                        .and_then(Value::as_array)
+                        .map(|r| run_text(r))
+                        .unwrap_or_default();
+                    if !title.is_empty() {
+                        out.push(Playlist {
+                            id: id.to_owned(),
+                            title,
+                            count: None,
+                            cover: web_cover(row),
+                        });
+                    }
+                }
+            }
             for val in map.values() {
                 collect_web_playlists(val, out);
             }
@@ -319,6 +376,23 @@ fn collect_web_playlists(v: &Value, out: &mut Vec<Playlist>) {
             }
         }
         _ => (),
+    }
+}
+
+fn find_like_status(v: &Value) -> Option<&str> {
+    match v {
+        Value::Object(map) => {
+            if let Some(status) = map
+                .get("likeButtonRenderer")
+                .and_then(|lb| lb.get("likeStatus"))
+                .and_then(Value::as_str)
+            {
+                return Some(status);
+            }
+            map.values().find_map(find_like_status)
+        }
+        Value::Array(arr) => arr.iter().find_map(find_like_status),
+        _ => None,
     }
 }
 

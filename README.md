@@ -104,7 +104,7 @@ Cycle through **5 monochrome art renderers**: **HD Mono** (`▀` square half-blo
 - **Smart Radio Up Next & Clean 3-Tier Queue** — fetches YouTube Music `RDAMVM` / `RD` recommendations with clone deduplication, noise filtering (`karaoke`, `1 hour`, `slowed`, `sped up`, etc. unless the seed matches), fresh discovery bias beyond saved Library tracks, real-time quick-skip & like artist feedback, and artist diversity spreading. Separates `History`, `Now Playing`, `Your Queue`, `Next from Album/Playlist`, and `Up Next · Radio`.
 - **Live Audio-Reactive FFT Spectrum** — 512-point pure-Rust radix-2 FFT with precomputed Hann window tapping `@DEFAULT_MONITOR@` via `parec` on Linux, automatically sleeping on static/album/help screens with procedural fallback when unavailable.
 - **Clean Typography & HTML Entity Decoding** — decodes single- and double-encoded entities (`&#39;`, `&amp;`, `&quot;`, etc.), normalizes smart quotes/dashes, and strips control/bidi characters across titles, artists, albums, playlists, lyrics, and cached state.
-- **YouTube Music OAuth & Native MPRIS2** — Google OAuth device flow (no guest mode), Library, Albums, Playlists, Likes (`H`), Shuffle (`S`), Repeat (`O`), Radio Autoplay (`U`), search history (`↑` / `↓`), and Linux `org.mpris.MediaPlayer2.reloc` D-Bus support (`playerctl`, Waybar/Polybar, KDE, GNOME).
+- **Direct Browser Sign-In, Native MPRIS2 & Linux Discord RPC** — direct login via your OS default browser (no JSON required), Library, Albums, Playlists, Likes (`H`), Shuffle (`S`), Repeat (`O`), Radio Autoplay (`U`), Settings (`6`/`,`), Linux `org.mpris.MediaPlayer2.reloc` D-Bus support (`playerctl`, Waybar/Polybar, KDE, GNOME), and zero-dependency Linux Discord Rich Presence over local Unix IPC (`discord-ipc-0..9`, including Flatpak/Snap/Vesktop sockets; override Application ID via `RELOC_DISCORD_CLIENT_ID` or `discord_client_id` in `state.json`).
 - **Orphan-Proof Lifecycle** — `PR_SET_PDEATHSIG(SIGKILL)`, `SIGHUP`/`SIGTERM`/`SIGINT` handlers, and `POLLHUP` detection guarantee `mpv` and `parec` terminate cleanly when closing your terminal window.
 
 ## Lightweight Footprint
@@ -168,29 +168,41 @@ cargo run --locked --release
 
 ## First Sign-In
 
-1. In [Google Cloud Console](https://console.cloud.google.com/apis/library/youtube.googleapis.com), enable **YouTube Data API v3** and configure your OAuth consent screen (if in *Testing*, add your Google account as a test user).
-2. Under **Google Auth Platform → Clients**, create an **OAuth client ID** of type **TVs and Limited Input devices** and download the JSON file.
-3. Run `reloc`, press `I`, enter the JSON file path, and press `Enter`.
-4. Press `Enter` again to start device login, then press `B` to open Google's verification page and approve access.
+No Google Cloud project or OAuth JSON file is required:
 
-Alternatively, set `RELOC_CLIENT_ID` and `RELOC_CLIENT_SECRET` in your environment. Configuration and local state live in `$XDG_CONFIG_HOME/reloc` (default `~/.config/reloc`) or `%APPDATA%\reloc`. Never commit your OAuth client JSON or tokens.
+1. Run `reloc` and press **`Enter`** (or click **Sign in with \<your browser\>**).
+2. Reloc automatically uses your **OS default browser** — supports both **Firefox/Gecko** (Zen Browser, Firefox, LibreWolf, Waterfox, Floorp — un-automated isolated profile, requires `sqlite3` or `python3` to read its temp cookie DB) and **Chromium** (Brave, Chrome, Chromium, Edge, Vivaldi, Opera). Override with `RELOC_BROWSER` if desired.
+3. Sign in directly on Google's real page (2FA and passkeys work normally). Once YouTube Music is verified, Reloc closes the temporary window, deletes the temporary profile, and saves your session to `web.json` (mode `0600` on Unix, DPAPI-protected on Windows). Your real browser profile is never read or modified.
+
+**Manual / headless SSH (still no JSON):** sign in at `music.youtube.com`, copy the `Cookie` header or **Copy as cURL** from DevTools Network tab, press **`C`** in Reloc, paste (masked on screen), and press `Enter`.
+
+<details>
+<summary>Optional legacy OAuth device flow (Google Cloud JSON)</summary>
+
+1. Enable **YouTube Data API v3** in [Google Cloud Console](https://console.cloud.google.com/apis/library/youtube.googleapis.com) and create an OAuth client ID of type **TVs and Limited Input devices**.
+2. Press **`I`** in Reloc to import the JSON (or set `RELOC_CLIENT_ID` and `RELOC_CLIENT_SECRET`), then press **`O`** to start device login and **`B`** to open the verification URL.
+
+</details>
+
+Configuration and local state live in `$XDG_CONFIG_HOME/reloc` (default `~/.config/reloc`) or `%APPDATA%\reloc`. Press `Ctrl-L` to sign out and remove `web.json` / `oauth.json`. Never commit session or client files.
 
 ## Shortcuts & Mouse
 
 | Input | Action |
 |---|---|
 | `/` (`Tab`, `↑`/`↓`) | Focus search bar (`Tab` switches Songs / Albums, `↑`/`↓` recalls history) |
-| `1`/`L`, `2`/`B`, `3`/`G`, `4`/`K`, `5`/`Y` | Library, Albums, Playlists, Queue, Lyrics |
+| `1`/`L`, `2`/`B`, `3`/`G`, `4`/`K`, `5`/`Y`, `6`/`,` | Library, Albums, Playlists, Queue, Lyrics, Settings |
 | `Z`, `V` | Fullscreen Zen mode, cycle art mode (**HD Mono / Braille HD / ASCII HD / 3D Cassette / 3D Turntable**) |
 | `T`, `E` | Cycle lyric style (**Original / Coding / Word**), cycle code language (**Rust / Python / JS**) |
-| `Space`, `N` / `P`, `←` / `→` | Play / pause, next / previous track, seek 5s (or browse albums) |
+| `Space`, `N` / `P`, `←` / `→` | Play / pause, next / previous track, seek (default 5s, configurable in Settings) |
 | `S`, `O`, `U` | Shuffle, Repeat (Off / Queue / Track), Smart Radio autoplay |
 | `H`, `A` / `D` / `C` | Like / unlike track, add to queue / remove (or dismiss radio) / clear upcoming queue |
 | `[` / `]`, `\`, `Home` | Adjust lyric sync offset ±0.25s, reset offset, snap to live line |
-| `+` / `-`, `R`, `M` | Volume, reload media (or refresh radio in Queue), toggle motion |
+| `+` / `-` (`Shift+↑`/`↓`), `X` / `0` | Volume ±5%, mute / unmute (with live darkroom HUD) |
+| `R`, `M` | Reload media (or refresh radio in Queue), toggle motion |
 | `Ctrl-L`, `?`, `Esc`, `Q` | Sign out, shortcuts overlay, back / exit Zen, quit |
 | **Mouse — Vinyl / Cassette / Platter** | Hover for glint, **left-click `+10s`**, **right-click `-10s`**, **drag to pull vinyl out** (elastic spring-back on release) or **drag circularly to spin-scrub** |
-| **Mouse — UI** | Click tabs, search, covers, tracks, lyric mode/language chips, transport controls, seekbar, or any synced lyric line to seek |
+| **Mouse — UI** | Click tabs, search, covers, tracks, lyric mode/language chips, transport controls, seekbar, **click/drag/scroll the volume bar (`VOL` to mute)**, or click any synced lyric line to seek |
 
 ## Attribution & License
 
